@@ -57,7 +57,7 @@ app/
 - **Python 版本特性**：用 3.12 语法（`list[dict]`、`str | None`、海象运算符），不写兼容旧版的写法
 - **函数长度**：单个函数尽量不超过 50 行，超过就拆分；一个函数只做一件事
 - **错误处理**：只在「外部边界」处理异常（网络调用、文件读取、用户输入）；内部逻辑让错误自然抛出，禁止吞异常不报告；附加性步骤失败要回退主流程（参考 `_condense_question` 的 try/except 模式）
-- **禁止**：为了「健壮」加永远用不到的参数/配置/兜底分支；提前抽象只有一个实现的接口；无意义的包装函数
+- **抽象时机（需求驱动，不搞教条）**：允许提前抽象，前提是符合工程规范（单一职责、依赖单向、接口稳定、有清晰接缝）。但必须由需求信号驱动——出现第 2 个实现、第 2 个调用方、多工具分发、测试需要替换实现等信号时及时抽象；判断「该不该抽象」看需求信号，判断「抽象得好不好」看工程规范。仍然禁止的是：没有需求信号就为假设性未来预支架构（只有一个实现就上接口类、只有一个调用方就包一层、加永远用不到的参数/配置/兜底分支）
 
 ## 5. 修改策略规则（AI 行为约束）
 
@@ -125,7 +125,8 @@ app/
 | `app/knowledge/store.py` | knowledge | ChromaDB 客户端单例 + 共享写锁 `write_lock` |
 | `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理 |
 | `app/knowledge/retriever.py` | knowledge | 向量检索 + 距离阈值过滤 + 可选 rerank 精排 |
-| `app/application/chain.py` | application | LLM 调用、追问改写、prompt 组装、流式回答 |
+| `app/application/chain.py` | application | Agent 大脑与出口：LLM 调用（超时+指数退避重试）、run_agent 循环编排、流式输出管道、引用验证、密钥脱敏、历史清洗 |
+| `app/application/tools.py` | application | 工具层：TOOLS 注册表（query_knowledge/list_documents/calculate）、execute_tool_calls 查表分发、各工具执行体（AST 白名单安全计算器等）。新增工具 = TOOLS 加说明 + 写执行体 + 注册一行 |
 | `app/application/ui.py` | application | Gradio 界面、引用来源标注、会话历史管理 |
 | `tests/eval_set.jsonl` | 测试 | 检索评估用例（库内命中/库外问题） |
 | `config` | 配置 | 敏感配置（gitignore，严禁提交） |
