@@ -1,0 +1,16 @@
+{"question": "这个项目用什么模型把文字变成向量？", "expected_source": "项目说明.md", "category": "in_easy"}
+{"question": "知识库支持哪些文件格式？放在哪个目录？", "expected_source": "项目说明.md", "category": "in_easy"}
+{"question": "向量数据库的数据持久化在哪个目录？", "expected_source": "项目说明.md", "category": "in_easy"}
+{"question": "不想重启程序，怎么手动触发知识库同步？", "expected_source": "项目说明.md", "category": "in_easy"}
+{"question": "默认每个文本块多少字符？检索返回几个片段？", "expected_source": "项目说明.md", "category": "in_easy"}
+{"question": "我的文档内容会被上传到云端吗？", "expected_source": "项目说明.md", "category": "in_easy"}
+{"question": "如果我修改了一个 md 文件，需要把整个库重新入库一遍吗？", "expected_source": "项目说明.md", "category": "in_hard"}
+{"question": "删掉 docs 里的一个文件后，它在向量库里的旧数据会残留吗？", "expected_source": "项目说明.md", "category": "in_hard"}
+{"question": "问答时调用的大模型是哪家服务？", "expected_source": "项目说明.md", "category": "in_hard"}
+{"question": "相邻两个文本块之间为什么要有一段重复内容？", "expected_source": "项目说明.md", "category": "in_hard"}
+{"question": "想换别的厂商的大模型，代码需要大改吗？", "expected_source": "项目说明.md", "category": "in_hard"}
+{"question": "怎么做红烧肉？", "expected_source": null, "category": "out"}
+{"question": "量子纠缠是什么？", "expected_source": null, "category": "out"}
+{"question": "推荐几本学习 Rust 的书", "expected_source": null, "category": "out"}
+{"question": "苹果公司现任 CEO 是谁？", "expected_source": null, "category": "out"}
+{"question": "怎么用 Python 爬取网页数据？", "expected_source": null, "category": "out"}

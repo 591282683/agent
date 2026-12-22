@@ -1,0 +1,149 @@
+# 项目根目录下的配置文件解析模块
+# 说明：项目根目录（最外层）有个叫 `config` 的文件，
+# 里面用「键=值」的格式写着各种设置（比如 LLM 的 API Key、切块大小等）。
+# 这个模块负责把它读出来，转换成 Python 变量，供其他文件使用。
+
+import os  # os.environ 用来读环境变量
+from pathlib import Path  # Path 用来处理文件路径
+
+# 找到本项目根目录：__file__ 是当前文件（app/base/config.py），
+# 往上三级 = base 的上一级 app/，再上一级 = 项目根目录
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
+
+def _load_config():
+    """把项目根目录下 config 文件里的每一行「键=值」读进一个字典里。
+
+    示例 config 文件内容：
+        LLM_API_KEY=sk-xxx
+        CHUNK_SIZE=500
+    读完后得到：{"LLM_API_KEY": "sk-xxx", "CHUNK_SIZE": "500"}
+    """
+    cfg = {}
+    config_path = PROJECT_ROOT / "config"  # config 文件的完整路径
+    if config_path.exists():
+        # 逐行读取文件，跳过空行、# 开头的注释行、以及没有 = 的行
+        for line in config_path.read_text(encoding="utf-8").splitlines():
+            line = line.strip()  # 去掉行首尾的空格
+            if not line or line.startswith("#") or "=" not in line:
+                continue
+            # 按 = 切成两半：左边是键，右边是值；split 的 1 表示最多切 1 次
+            # （这样值里面即使有 = 号也不会被切坏，比如 LLM_API_KEY=sk-abc=def）
+            k, v = line.split("=", 1)
+            cfg[k.strip()] = v.strip()
+    return cfg
+
+
+_CFG = _load_config()  # 模块加载时读一次配置
+
+
+def _get(key, default=None):
+    """按优先级取配置：环境变量 > config 文件 > 默认值。
+
+    用环境变量优先是因为有些工具（比如部署平台）习惯把
+    API Key 放在环境变量里，这样优先读它们更安全。
+    """
+    return os.environ.get(key) or _CFG.get(key, default)
+
+
+# ---------- 云端 LLM（问答回答用的大语言模型） ----------
+LLM_BASE_URL = _get("LLM_BASE_URL", "https://api.deepseek.com")  # API 服务地址
+LLM_API_KEY = _get("LLM_API_KEY", "")  # 你的 API 密钥，需要在 config 里填
+LLM_MODEL = _get("LLM_MODEL", "deepseek-chat")  # 用哪个模型
+
+# LLM 调用的可靠性参数：
+# LLM_TIMEOUT_SECONDS —— 单次请求超时（秒）。LLM 是外部网络服务，不给超时的话
+#   网络抖动时请求会无限挂起，界面表现为「卡死不动」。
+# LLM_MAX_RETRIES —— 最多额外重试几次（首次调用不算）。
+# LLM_RETRY_BACKOFF —— 指数退避的起始等待秒数，第 n 次重试前等
+#   backoff * 2**n 秒（默认 2s、4s），避免集中重试打爆本就过载的服务。
+LLM_TIMEOUT_SECONDS = int(_get("LLM_TIMEOUT_SECONDS", "60"))
+LLM_MAX_RETRIES = int(_get("LLM_MAX_RETRIES", "2"))
+LLM_RETRY_BACKOFF = float(_get("LLM_RETRY_BACKOFF", "2"))
+
+# LLM_TEMPERATURE：回答的随机性（0~1）。RAG 问答用低温度（默认 0.3）让回答更稳定；
+# 调高更有创造性但也更容易跑题。原来写死在 chain.py 里，现收进配置，遵守
+# 「可调参数一律走 config」的项目规则。
+LLM_TEMPERATURE = float(_get("LLM_TEMPERATURE", "0.3"))
+
+# ---------- 本地 Embedding（把文字变成向量的模型） ----------
+# DEFAULT_EMBEDDING_MODEL：项目历史版本一直用的默认模型。旧版入库数据没有记录
+# 模型名，一致性校验靠「当前配置是否还是默认模型」来推断旧数据是否兼容。
+DEFAULT_EMBEDDING_MODEL = "BAAI/bge-small-zh-v1.5"
+EMBEDDING_MODEL = _get("EMBEDDING_MODEL", DEFAULT_EMBEDDING_MODEL)
+
+# ---------- HuggingFace 联网设置（仅影响本地 Embedding 模型的加载） ----------
+# 本项目 Embedding 必须本地运行，模型应提前下载到 ~/.cache/huggingface。
+# HF_OFFLINE=1（默认）强制离线模式：只用本地缓存，绝不联网检查更新——
+# 联网检查 huggingface.co 在国内经常连接重置，会让启动卡在重试上。
+# 若换新模型需要下载：临时设 HF_OFFLINE=0，并可用
+# HF_ENDPOINT=https://hf-mirror.com 走国内镜像加速。
+HF_OFFLINE = _get("HF_OFFLINE", "1") == "1"
+HF_ENDPOINT = _get("HF_ENDPOINT", "")
+
+# 把上面的配置写进环境变量，huggingface_hub 库会自动读取生效
+# （config 模块被 import 时执行，早于任何模型加载，顺序安全）
+if HF_OFFLINE:
+    os.environ["HF_HUB_OFFLINE"] = "1"
+else:
+    os.environ.pop("HF_HUB_OFFLINE", None)
+if HF_ENDPOINT:
+    os.environ["HF_ENDPOINT"] = HF_ENDPOINT
+
+# ---------- RAG 参数 ----------
+# CHUNK_SIZE：把文档切成多小块，每块最长多少个字符
+# CHUNK_OVERLAP：相邻两块之间重叠多少字符，避免句子被切断导致漏检
+RETRIEVE_TOP_K = int(_get("RETRIEVE_TOP_K", "5"))  # 每次提问检索回多少个最相关的片段
+CHUNK_SIZE = int(_get("CHUNK_SIZE", "500"))
+CHUNK_OVERLAP = int(_get("CHUNK_OVERLAP", "50"))
+
+# ---------- 检索质量（用 scripts/eval_retrieval.py 标定） ----------
+# 余弦距离 = 1 - 相似度，越小越相关。
+# 片段与问题的距离超过这个阈值就视为「无关」，直接丢弃；
+# 全部被丢弃时检索返回空列表，问答会走「知识库没有相关内容」的分支。
+# 标定方法：跑 scripts/eval_retrieval.py，看「库内正确片段」和「库外问题」
+# 两个距离分布之间有没有分界，取分界中点（脚本会直接给出推荐值）。
+# 实测（bge-small-zh-v1.5 + 当前金标集）：库内命中距离 [0.36, 0.58]，
+# 库外问题距离 [0.43, 0.72]，两组重叠——取 0.6 是权衡点：库内全部保留，
+# 库外能拦下大部分；若要更准的拒答，启用 RERANK_MODEL 用语义分数判断。
+RETRIEVE_DISTANCE_THRESHOLD = float(_get("RETRIEVE_DISTANCE_THRESHOLD", "0.6"))
+
+# ---------- Agent（Function Calling） ----------
+# AGENT_MAX_TOOL_ROUNDS：Agent 循环里模型最多发起几轮工具调用（检索）。
+# 防止模型失控反复调工具烧 token；到上限后强制让模型基于已检索到的片段作答。
+AGENT_MAX_TOOL_ROUNDS = int(_get("AGENT_MAX_TOOL_ROUNDS", "3"))
+
+# 可选：交叉编码器精排（rerank）。留空 = 关闭（默认）；
+# 填模型名（如 BAAI/bge-reranker-base）启用。启用后链路变成：
+# 向量粗召回 RERANK_CANDIDATES 个候选 → reranker 对「问题,片段」逐对打分 → 重排取 Top-K。
+# 代价：启用时首次要下载模型（bge-reranker-base 约 1GB），且每次提问多一次推理。
+RERANK_MODEL = _get("RERANK_MODEL", "")
+RERANK_CANDIDATES = int(_get("RERANK_CANDIDATES", "20"))  # rerank 前先粗召回多少个候选
+
+# HISTORY_TURNS：多轮对话时发给 LLM 的「最近 N 条历史消息」数量。
+# 指代消解（"那第二个方案呢？"）几乎总指向最近几轮，太久远的历史对当前问题没帮助，
+# 反而白白消耗 token。问题改写和组装 prompt 共用这一个窗口大小。
+HISTORY_TURNS = int(_get("HISTORY_TURNS", "6"))
+
+# ---------- 服务 ----------
+GRADIO_PORT = int(_get("GRADIO_PORT", "7860"))  # 网页界面的端口号
+
+# ---------- 界面安全（登录 + 限流） ----------
+# GRADIO_USER / GRADIO_PASSWORD：网页登录账号密码。两个都留空 = 本地开发模式，
+# 不启用登录；部署到公网前必须都填上，否则任何人都能白嫖你的 LLM API 额度。
+# 密码只写在根目录 config 文件（已 gitignore），严禁写进代码或文档。
+GRADIO_USER = _get("GRADIO_USER", "")
+GRADIO_PASSWORD = _get("GRADIO_PASSWORD", "")
+
+# GRADIO_RATE_LIMIT_MAX / GRADIO_RATE_LIMIT_WINDOW：滑动窗口限流——
+# 每个用户在每个窗口（秒）内最多发起 GRADIO_RATE_LIMIT_MAX 次提问。
+# 防的是脚本/机器短时间内打爆 API 额度；正常对话频率远低于这个上限。
+GRADIO_RATE_LIMIT_MAX = int(_get("GRADIO_RATE_LIMIT_MAX", "6"))
+GRADIO_RATE_LIMIT_WINDOW = int(_get("GRADIO_RATE_LIMIT_WINDOW", "60"))
+
+# ---------- 数据目录 ----------
+DOCS_DIR = PROJECT_ROOT / "data" / "docs"  # 放你自己的知识文档（md/txt）
+CHROMA_DIR = PROJECT_ROOT / "data" / "chroma"  # ChromaDB 向量数据库的存储位置
+LOG_DIR = PROJECT_ROOT / "data" / "logs"  # 日志目录：运行日志 + 问答使用记录
+APP_LOG_FILE = LOG_DIR / "app.log"  # 运行日志（logging 输出，按大小自动滚动）
+USAGE_LOG_FILE = LOG_DIR / "usage.jsonl"  # 问答使用记录（每行一条 JSON：token 用量/耗时）
