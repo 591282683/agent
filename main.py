@@ -39,6 +39,15 @@ def main():
         stat["removed_sources"],
     )
 
+    # 第 2.5 步：构建 BM25 关键词索引（混合检索的关键词路）。
+    # 启动后全量建一次；之后入库/删除时由 ingest 增量维护。
+    # 放在同步之后：同步刚写完的片段一并进索引。
+    from app.base.config import BM25_ENABLED
+    from app.knowledge.bm25_index import ensure_built
+
+    if BM25_ENABLED:
+        ensure_built()
+
     # 第 3 步：启动网页界面（会一直运行直到按 Ctrl+C）
     from app.application.ui import launch
     launch()

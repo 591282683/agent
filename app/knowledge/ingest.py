@@ -20,6 +20,7 @@ from app.base.config import (
     DOCS_DIR,
     EMBEDDING_MODEL,
 )
+from app.knowledge import bm25_index
 from app.knowledge.store import collection, write_lock
 
 
@@ -129,6 +130,9 @@ def ingest_file(path: Path, embed_fn) -> int:
     "查指纹 → 删旧块 → 写新块"是三步操作，Chroma 单条写命令内部有锁，
     但这三步合在一起没有保护；Gradio 不同事件跑在不同线程，
     两个人同时点"同步"就会互相踩，所以让整个写路径串行执行。
+
+    BM25 索引同步维护：删旧块/写新块的同时调用 bm25_index 的增删
+    （仍在同一把 write_lock 内，保证「向量库 + 关键词索引」两份数据一致变化）。
     """
     with write_lock:
         meta = _file_meta(path)      # 当前文件的指纹
@@ -141,6 +145,7 @@ def ingest_file(path: Path, embed_fn) -> int:
         # 内容变了或首次入库：先把该文件的旧片段全部删掉（首次入库时本来就是空）
         if old:
             collection.delete(where={"source": str(path)})
+            bm25_index.remove_file(str(path))  # 关键词索引同步清掉该文件的旧片段
 
         text = path.read_text(encoding="utf-8", errors="ignore")  # errors=ignore 防止个别乱码字符导致崩溃
         chunks = _chunk_text(text)
@@ -160,6 +165,8 @@ def ingest_file(path: Path, embed_fn) -> int:
         } for i in range(len(chunks))]
         # add 是批量写入：ids 唯一标识、documents 原文、metadatas 元数据、embeddings 向量
         collection.add(ids=ids, documents=chunks, metadatas=metadatas, embeddings=embed_fn(chunks))
+        # 关键词索引同步加入新片段（原文分词入倒排表，见 bm25_index.py）
+        bm25_index.add_chunks(ids, chunks, metadatas)
         return len(chunks)
 
 
@@ -249,6 +256,7 @@ def sync_docs(embed_fn) -> dict:
         if Path(src) not in current:
             with write_lock:
                 collection.delete(where={"source": src})
+                bm25_index.remove_file(src)  # 关键词索引同步清掉残留片段
             cleaned.add(src)
 
     # 返回统计信息（供界面/启动日志显示）

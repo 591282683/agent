@@ -90,7 +90,7 @@ app/
 
 - 只在用户明确要求时才 commit；不主动 push
 - commit 前检查：`config` 文件、`data/` 目录（文档与向量库）、`.venv/` 绝不能进入暂存区
-- commit 信息用中文一句话说清「为什么改」
+- commit 信息格式：新增特性用 `feat:xxx`，修复 bug 用 `bugfix:xxx`；正文用中文一句话说清「为什么改」
 
 ## 9. 回复与沟通规则
 
@@ -118,15 +118,16 @@ app/
 
 | 文件 | 层 | 职责 |
 |---|---|---|
-| `main.py` | 入口 | 启动编排：增量同步知识库 → 启动 Gradio |
+| `main.py` | 入口 | 启动编排：增量同步知识库 → 构建 BM25 关键词索引 → 启动 Gradio |
 | `app/base/config.py` | base | 读取根目录 `config` 文件 + 环境变量，暴露全部可调参数 |
 | `app/base/embeddings.py` | base | 加载本地 SentenceTransformer，提供统一的 `embed_fn` |
 | `app/base/reranker.py` | base | 可选交叉编码器精排模型的加载与缓存 |
 | `app/base/ratelimit.py` | base | 滑动窗口限流器（base 层基础设施，ui.py 与 api.py 两个出口共用） |
 | `app/base/sessions.py` | base | 会话持久化（SQLite 按 session_id 存取聊天历史，base 层基础设施；api.py 存档/接续，清洗在 api.py 做） |
 | `app/knowledge/store.py` | knowledge | ChromaDB 客户端单例 + 共享写锁 `write_lock` |
-| `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理 |
-| `app/knowledge/retriever.py` | knowledge | 向量检索 + 距离阈值过滤 + 可选 rerank 精排 |
+| `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理（写路径持锁，同步维护 BM25 索引） |
+| `app/knowledge/bm25_index.py` | knowledge | BM25 关键词召回索引（内存倒排索引，jieba 分词；启动从 ChromaDB 全量构建、入库/删除时增量维护，ChromaDB 仍是唯一事实源） |
+| `app/knowledge/retriever.py` | knowledge | 混合检索：向量路 ∥ BM25 路 → RRF 按排名融合 → 距离阈值过滤 + 可选 rerank 精排 |
 | `app/application/chain.py` | application | Agent 大脑与出口：LLM 调用（超时+指数退避重试）、run_agent 循环编排、流式输出管道、引用验证、密钥脱敏、历史清洗 |
 | `app/application/tools.py` | application | 工具层：TOOLS 注册表（query_knowledge/list_documents/calculate）、execute_tool_calls 查表分发、各工具执行体（AST 白名单安全计算器等）。新增工具 = TOOLS 加说明 + 写执行体 + 注册一行 |
 | `app/application/ui.py` | application | Gradio 界面（人的演示出口）、引用来源标注、会话历史管理 |

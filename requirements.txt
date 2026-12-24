@@ -4,3 +4,5 @@ gradio
 openai
 fastapi
 uvicorn
+rank-bm25
+jieba

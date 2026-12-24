@@ -108,6 +108,19 @@ CHUNK_OVERLAP = int(_get("CHUNK_OVERLAP", "50"))
 # 库外能拦下大部分；若要更准的拒答，启用 RERANK_MODEL 用语义分数判断。
 RETRIEVE_DISTANCE_THRESHOLD = float(_get("RETRIEVE_DISTANCE_THRESHOLD", "0.6"))
 
+# ---------- 混合检索（BM25 关键词 + 向量 RRF 融合） ----------
+# BM25_ENABLED：是否启用 BM25 关键词召回路。两路每次都并行跑、RRF 融合（不存在"选哪条路"）；
+#   向量路擅长语义（同义改写、概念），BM25 路擅长精确词（产品型号、订单号、专有名词）。
+#   关闭则回到纯向量检索（对照实验 / 回归排查用）。
+BM25_ENABLED = _get("BM25_ENABLED", "1") == "1"
+# BM25_TOP_K：BM25 关键词路每次召回多少个候选，参与 RRF 融合
+BM25_TOP_K = int(_get("BM25_TOP_K", "20"))
+# RRF_K：RRF（倒数排名融合）的平滑常数，公式 score(d) = Σ 1/(RRF_K + rank)。
+#   作用是压平头部名次差距——有了它，第 1 名(1/61)和第 2 名(1/62)差距很小，
+#   真正的区分度来自「出现在几路里」（两路都命中 ≈ 单路两倍分），防止单路霸权。
+#   60 是原论文实验的经验值，无需调。
+RRF_K = int(_get("RRF_K", "60"))
+
 # ---------- Agent（Function Calling） ----------
 # AGENT_MAX_TOOL_ROUNDS：Agent 循环里模型最多发起几轮工具调用（检索）。
 # 防止模型失控反复调工具烧 token；到上限后强制让模型基于已检索到的片段作答。
