@@ -147,3 +147,9 @@ CHROMA_DIR = PROJECT_ROOT / "data" / "chroma"  # ChromaDB 向量数据库的存�
 LOG_DIR = PROJECT_ROOT / "data" / "logs"  # 日志目录：运行日志 + 问答使用记录
 APP_LOG_FILE = LOG_DIR / "app.log"  # 运行日志（logging 输出，按大小自动滚动）
 USAGE_LOG_FILE = LOG_DIR / "usage.jsonl"  # 问答使用记录（每行一条 JSON：token 用量/耗时）
+
+# SESSIONS_DB_PATH：会话持久化的 SQLite 文件路径。
+# 聊天历史按 session_id 存在这里，刷新页面/重连后对话不丢（清单 1.1）。
+# 现阶段单进程单机用文件级 SQLite（标准库自带、零运维）；将来多实例部署时
+# 换 Redis/Postgres，读写函数签名不变（接口稳定，调用方无感）。
+SESSIONS_DB_PATH = _get("SESSIONS_DB_PATH", str(PROJECT_ROOT / "data" / "sessions.db"))

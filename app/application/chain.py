@@ -239,8 +239,11 @@ def _strip_display_noise(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def run_agent(question: str, history: list[dict] | None, embed_fn):
+def run_agent(question: str, history: list[dict] | None, embed_fn, tool_calls_out: list[str] | None = None):
     """Agent 主循环（完全体）：控制流交给模型，Python 只提供工具和安全兜底。
+
+    tool_calls_out：可选的收集器（如评估脚本传一个空列表进来），模型每发起
+    一次工具调用就把工具名追加进去；None（默认）时不收集，现有调用方零改动。
 
     trace_id：入口生成，贯穿本次问答的所有 LLM 用量记录、工具执行日志和
     qa 摘要——一次回答是多轮调用，没有它这些记录就串不起来（可观测地基）。
@@ -285,6 +288,8 @@ def run_agent(question: str, history: list[dict] | None, embed_fn):
             direct = msg.content  # 模型决定不查库（或觉得片段够了），直接作答
             break
         tool_rounds += 1
+        if tool_calls_out is not None:  # 评估/观测方需要时，记录模型发起的工具名
+            tool_calls_out.extend(call.function.name for call in msg.tool_calls)
         # OpenAI 协议要求：把模型的工具调用意图原样回传，紧跟 tool 结果消息
         messages.append(msg)
         messages.extend(execute_tool_calls(msg.tool_calls, all_hits, embed_fn, trace_id))

@@ -17,13 +17,14 @@
 
 import functools  # 复用装饰器工具：给路由函数挂限流
 import json
+import logging
 import secrets  # 密码常量时间比较，防时序侧信道（与 ui.py 同一做法）
 
 from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field  # 请求体校验：字段类型/长度在进入业务前拦住
 
-from app.application.chain import answer_stream
+from app.application.chain import _strip_display_noise, answer_stream
 from app.base.config import (
     GRADIO_PASSWORD,  # 与 Gradio 共用同一对账号密码（统一在根目录 config 配置）
     GRADIO_RATE_LIMIT_MAX,
@@ -32,6 +33,7 @@ from app.base.config import (
 )
 from app.base.logging import setup_logging
 from app.base.ratelimit import SlidingWindowLimiter
+from app.base.sessions import load_history, save_history  # 会话持久化（base 层基础设施）
 
 setup_logging()  # uvicorn 直接加载本模块时不经过 main.py，日志要在这里配置
 
@@ -47,6 +49,9 @@ class ChatRequest(BaseModel):
 
     question: str = Field(min_length=1, max_length=2000)  # 超长问题直接拒绝
     history: list[dict] = Field(default_factory=list, max_length=50)
+    # 会话 ID（可选）：带上它服务端自动接续/保存历史，调用方无需每次传全量 history；
+    # 同 session_id 重复请求会覆盖为最新完整对话。传了 history 则以 history 为准（显式覆盖）
+    session_id: str | None = Field(default=None, max_length=64)
 
 
 def _require_auth(request: Request) -> str:
@@ -122,6 +127,10 @@ async def chat(request: Request, body: ChatRequest):
         {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
         for m in body.history
     ]
+    # 会话持久化：带了 session_id 但没传 history → 从库里接上上一轮对话；
+    # 传了 history 则以调用方给的为准（显式覆盖，适合前端自己管历史的场景）
+    if body.session_id and not body.history:
+        history = load_history(body.session_id)
 
     def _pump(q, sentinel):
         """把 answer_stream 的产出搬进线程安全队列。
@@ -130,12 +139,31 @@ async def chat(request: Request, body: ChatRequest):
         路由跑在事件循环上——直接 for 消费会卡死整个服务的并发。
         所以把同步生成器丢进线程池执行，产出经 queue 转交给事件循环。
         """
+        reply = ""  # 顺路累积本轮回答全文，供存档用（不额外消费一次流）
         try:
             for item in answer_stream(body.question, history):
+                reply += item[0]  # item = (delta, hits)
                 q.put(item)
         except Exception as e:  # Agent 内部异常也要传出去，转成 SSE 错误事件
             q.put(e)
         finally:
+            # 回答完成后存档：之前的历史 + 本轮问答。存档是附加步骤，
+            # 失败只记日志不影响本次回答（回答已经推给用户了）
+            if body.session_id and reply:
+                try:
+                    clean = _strip_display_noise(reply)  # 引用来源等展示噪音不进历史（防污染下轮上下文）
+                    save_history(
+                        body.session_id,
+                        history
+                        + [
+                            {"role": "user", "content": body.question},
+                            {"role": "assistant", "content": clean},
+                        ],
+                    )
+                except Exception as e:
+                    logging.getLogger(__name__).warning(
+                        "会话存档失败 session_id=%s: %s", body.session_id, e
+                    )
             q.put(sentinel)
 
     async def sse():

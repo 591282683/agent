@@ -123,6 +123,7 @@ app/
 | `app/base/embeddings.py` | base | 加载本地 SentenceTransformer，提供统一的 `embed_fn` |
 | `app/base/reranker.py` | base | 可选交叉编码器精排模型的加载与缓存 |
 | `app/base/ratelimit.py` | base | 滑动窗口限流器（base 层基础设施，ui.py 与 api.py 两个出口共用） |
+| `app/base/sessions.py` | base | 会话持久化（SQLite 按 session_id 存取聊天历史，base 层基础设施；api.py 存档/接续，清洗在 api.py 做） |
 | `app/knowledge/store.py` | knowledge | ChromaDB 客户端单例 + 共享写锁 `write_lock` |
 | `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理 |
 | `app/knowledge/retriever.py` | knowledge | 向量检索 + 距离阈值过滤 + 可选 rerank 精排 |

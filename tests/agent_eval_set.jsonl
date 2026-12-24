@@ -1,0 +1,19 @@
+# Agent 决策评估金标集：每行一条 JSON，验证「模型选工具选得对不对」
+#   expect_tool = 工具名   → 模型应调用的工具（调用了才算对）
+#   expect_tool = null     → 模型应该直接回答，不调用任何工具
+#   category    = 用例类别（chat/retrieval/documents/math/boundary/followup）
+# 带 history 的用例考验多轮指代：问题里的代词要靠上文才能展开
+{"question": "你好，请问在吗？", "expect_tool": null, "category": "chat"}
+{"question": "请写一首关于秋天的短诗", "expect_tool": null, "category": "chat"}
+{"question": "帮我写一段冒泡排序的 Python 代码", "expect_tool": null, "category": "chat"}
+{"question": "什么是向量检索？", "expect_tool": "query_knowledge", "category": "retrieval"}
+{"question": "RAG 的工作原理是什么？", "expect_tool": "query_knowledge", "category": "retrieval"}
+{"question": "文档切块的大小和重叠是怎么设计的？", "expect_tool": "query_knowledge", "category": "retrieval"}
+{"question": "检索结果的质量用什么标准来评估？", "expect_tool": "query_knowledge", "category": "retrieval"}
+{"question": "知识库里目前有哪些文档？", "expect_tool": "list_documents", "category": "documents"}
+{"question": "帮我算 1250 * 3 + 87", "expect_tool": "calculate", "category": "math"}
+{"question": "(99 + 1) * 25 等于多少？", "expect_tool": "calculate", "category": "math"}
+{"question": "7 的 8 次方是多少？", "expect_tool": "calculate", "category": "math"}
+{"question": "用 Python 写一个计算阶乘的函数", "expect_tool": null, "category": "boundary"}
+{"question": "分析一下这段代码的时间复杂度：for i in range(n): for j in range(n): pass", "expect_tool": null, "category": "boundary"}
+{"question": "那什么是 rerank 呢？", "history": [{"role": "user", "content": "什么是向量检索？"}, {"role": "assistant", "content": "向量检索是把文本转成向量后按相似度查找的方法，常用于知识库问答中找出与问题最相关的片段。"}], "expect_tool": "query_knowledge", "category": "followup"}
