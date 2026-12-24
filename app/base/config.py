@@ -126,6 +126,11 @@ RRF_K = int(_get("RRF_K", "60"))
 # 防止模型失控反复调工具烧 token；到上限后强制让模型基于已检索到的片段作答。
 AGENT_MAX_TOOL_ROUNDS = int(_get("AGENT_MAX_TOOL_ROUNDS", "3"))
 
+# INPUT_MAX_CHARS：输入侧护栏的提问长度上限（字符数）。超长输入直接秒拒、不调 LLM——
+# 护栏的性价比逻辑就是「越早拦截越便宜」。与 api.py Pydantic 的 max_length 对齐
+# （那边管接口格式语义 422，这边管所有出口统一的安全防线），ui.py 出口由此自动获得保护。
+INPUT_MAX_CHARS = int(_get("INPUT_MAX_CHARS", "2000"))
+
 # 可选：交叉编码器精排（rerank）。留空 = 关闭（默认）；
 # 填模型名（如 BAAI/bge-reranker-base）启用。启用后链路变成：
 # 向量粗召回 RERANK_CANDIDATES 个候选 → reranker 对「问题,片段」逐对打分 → 重排取 Top-K。

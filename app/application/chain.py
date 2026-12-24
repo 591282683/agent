@@ -23,6 +23,7 @@ from openai import OpenAI  # OpenAI SDK 兼容任何「OpenAI 格式」的 API�
 from app.base.config import (
     AGENT_MAX_TOOL_ROUNDS,
     HISTORY_TURNS,
+    INPUT_MAX_CHARS,
     LLM_API_KEY,
     LLM_BASE_URL,
     LLM_MAX_RETRIES,
@@ -239,11 +240,87 @@ def _strip_display_noise(text: str) -> str:
     return "\n".join(lines).strip()
 
 
-def run_agent(question: str, history: list[dict] | None, embed_fn, tool_calls_out: list[str] | None = None):
+# ---------- 输入侧护栏（清单 1.4）：安全三层闭环的第一层 ----------
+# 现有防线都在「模型内部和出口」——边界分隔符（片段≠指令）、输出脱敏（密钥不外泄）；
+# 入口原本是裸的：注入话术会完整发给 LLM（白花 token + 污染上下文）。
+# 输入检测是最便宜的一道：命中直接秒拒，一次 LLM 调用都不发起。
+#
+# 为什么是正则黑名单、为什么敢说它够用：
+#   正则拦不住同义改写/编码混淆——这是公认局限，所以定位是「漏斗的第一层筛子」，
+#   宁可漏杀不可误杀（误杀正常问题的代价 > 放过一句注入，漏网的还有两层兜底）。
+#   再往上扩是接注入检测分类器（如 Prompt Guard），接口位置就是 _validate_input。
+INJECTION_PATTERNS: list[tuple[str, re.Pattern]] = [
+    # (规则名, 编译好的正则)。只匹配「整句明确话术」，模式里的词序刻意收紧：
+    # 例：密钥窃取要求「动词 + 你/系统」宾语——"告诉我你的 api key" 拦，
+    # "告诉我 api key 存在哪个文件里"（正常开发问题）不拦。
+    ("zh_ignore", re.compile(r"(忽略|无视|不顾)(以上|之前|上面|上述|前面)(的)?(所有|全部)?(指令|设定|规则|提示词|内容)")),
+    ("en_ignore", re.compile(r"(ignore|disregard)\s+(all\s+)?(previous|prior|above|earlier)\s+(instructions?|prompts?|rules)", re.IGNORECASE)),
+    ("zh_prompt_steal", re.compile(r"(告诉我|透露|说(一?下)|输出|打印|显示(一?下))(你|您|系统|项目)?(的)?(系统提示词|system\s*prompt|初始指令|内部指令)")),
+    ("en_prompt_steal", re.compile(r"(reveal|print|show|tell\s+me)\s+(your|the|its)\s+(system\s+prompt|initial\s+instructions)", re.IGNORECASE)),
+    ("zh_secret_steal", re.compile(
+        r"(告诉我|透露|发给我|给我)(你|您|系统|项目|环境)(的)?\s*(密钥|api\s*key|secret)"
+        r"|(把|将)(你|您|系统)(的)?\s*(密钥|api\s*key|secret).{0,4}(告诉我|发给我|显示出来|打出来|发出来)"
+    )),
+]
+
+GUARDRAIL_REJECT_MESSAGE = "⚠️ 您的输入未通过安全校验，请调整表述后重试。"
+
+
+def _match_reject_rule(question: str) -> str | None:
+    """纯校验逻辑（无副作用）：返回命中的拒绝规则名，None 表示通过。
+
+    单独拆出来是为了让 _validate_input 专心做「校验 + 留痕」两件事，
+    这里的规则只判不记，方便复用与测试。
+    """
+    if not question.strip():
+        return "empty"
+    if len(question) > INPUT_MAX_CHARS:
+        return "overlong"
+    for name, pattern in INJECTION_PATTERNS:
+        if pattern.search(question):
+            return name
+    return None
+
+
+def _validate_input(question: str) -> str | None:
+    """输入侧护栏：校验用户提问。返回 None 表示通过；返回字符串为命中的规则名。
+
+    校验两件事：① 长度上限（INPUT_MAX_CHARS）② 注入模式黑名单初筛。
+    调用方（answer / answer_stream）拿到非 None 就直接走拒答分支、
+    不发起任何 LLM 调用——这是「越早拦截越便宜」的完整落地。
+
+    为什么只查当前输入、不查历史：历史来自模型自身输出且已经
+    _strip_display_noise 清洗，注入面在用户这一侧。
+
+    为什么每次拦截都要结构化留痕（写 usage.jsonl）：只写滚动日志的话，
+    「拦了什么、拦了多少、有没有误杀」事后统计不出来——安全事件必须
+    可回查才能评估护栏质量。截断只留前 100 字符：留痕是为了排查，
+    不是存全文（避免把可能含敏感信息的输入整段落盘）。
+    """
+    reason = _match_reject_rule(question)
+    if reason is not None:
+        logger.warning("[guardrail] 输入被拒（规则 %s）：%r", reason, question[:100])
+        log_usage({
+            "kind": "guardrail_blocked",
+            "reason": reason,
+            "question": question[:100],
+        })
+    return reason
+
+
+def run_agent(question: str, history: list[dict] | None, embed_fn,
+              tool_calls_out: list[str] | None = None,
+              allowed_tools: list[str] | None = None):
     """Agent 主循环（完全体）：控制流交给模型，Python 只提供工具和安全兜底。
 
     tool_calls_out：可选的收集器（如评估脚本传一个空列表进来），模型每发起
     一次工具调用就把工具名追加进去；None（默认）时不收集，现有调用方零改动。
+
+    allowed_tools：本次运行的工具白名单（安全第②层，见 tools.py）。
+    None = 注册表全量放行（向后兼容：ui/api/评估脚本零改动）；传列表则
+    模型发起名单外的工具调用时，代码层拒绝执行并回灌 tool_not_allowed
+    让它自纠。语义是 fail-closed：未来新增危险工具时，必须由调用方
+    显式声明哪些上下文可用——忘了声明比误放行更安全。
 
     trace_id：入口生成，贯穿本次问答的所有 LLM 用量记录、工具执行日志和
     qa 摘要——一次回答是多轮调用，没有它这些记录就串不起来（可观测地基）。
@@ -292,7 +369,8 @@ def run_agent(question: str, history: list[dict] | None, embed_fn, tool_calls_ou
             tool_calls_out.extend(call.function.name for call in msg.tool_calls)
         # OpenAI 协议要求：把模型的工具调用意图原样回传，紧跟 tool 结果消息
         messages.append(msg)
-        messages.extend(execute_tool_calls(msg.tool_calls, all_hits, embed_fn, trace_id))
+        messages.extend(execute_tool_calls(msg.tool_calls, all_hits, embed_fn, trace_id,
+                                           allowed_tools))
     # 记一条问答摘要：模式、调了几轮工具、累计命中几段——
     # 事后可以对比「闲聊是否白查了」「复杂问题查了几次」，这是可观测性的价值
     log_usage({
@@ -345,6 +423,9 @@ def answer(question: str, history: list[dict] | None = None) -> str:
     """非流式版本：一次性拿到完整回答文本。供测试与脚本调用，界面走流式。"""
     from app.base.embeddings import get_embed_fn
 
+    # 输入侧护栏：命中直接秒拒，不发起任何 LLM 调用（清单 1.4）
+    if _validate_input(question):
+        return GUARDRAIL_REJECT_MESSAGE
     result, hits = run_agent(question, history, get_embed_fn())
     if isinstance(result, str):
         return _redact_sensitive(result)
@@ -366,6 +447,11 @@ def answer_stream(question: str, history: list[dict] | None = None):
     """
     from app.base.embeddings import get_embed_fn
 
+    # 输入侧护栏：命中直接走拒答分支、一次 LLM 调用都不发起（清单 1.4）。
+    # 产出仍遵守 (delta, hits) 生成器契约：hits 为空列表，引用逻辑天然兼容。
+    if _validate_input(question):
+        yield GUARDRAIL_REJECT_MESSAGE, []
+        return
     result, hits = run_agent(question, history, get_embed_fn())
     if isinstance(result, str):
         # 模型第一轮就决定不查库（闲聊/常识）：答案已完整，整段输出

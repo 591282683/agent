@@ -128,9 +128,10 @@ app/
 | `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理（写路径持锁，同步维护 BM25 索引） |
 | `app/knowledge/bm25_index.py` | knowledge | BM25 关键词召回索引（内存倒排索引，jieba 分词；启动从 ChromaDB 全量构建、入库/删除时增量维护，ChromaDB 仍是唯一事实源） |
 | `app/knowledge/retriever.py` | knowledge | 混合检索：向量路 ∥ BM25 路 → RRF 按排名融合 → 距离阈值过滤 + 可选 rerank 精排 |
-| `app/application/chain.py` | application | Agent 大脑与出口：LLM 调用（超时+指数退避重试）、run_agent 循环编排、流式输出管道、引用验证、密钥脱敏、历史清洗 |
-| `app/application/tools.py` | application | 工具层：TOOLS 注册表（query_knowledge/list_documents/calculate）、execute_tool_calls 查表分发、各工具执行体（AST 白名单安全计算器等）。新增工具 = TOOLS 加说明 + 写执行体 + 注册一行 |
+| `app/application/chain.py` | application | Agent 大脑与出口：输入侧护栏（_validate_input 长度+注入黑名单秒拒，拦截写 guardrail_blocked 留痕到 usage.jsonl）、LLM 调用（超时+指数退避重试）、run_agent 循环编排（可选 allowed_tools 工具白名单透传工具层）、流式输出管道、引用验证、密钥脱敏、历史清洗 |
+| `app/application/tools.py` | application | 工具层：TOOLS 注册表（query_knowledge/list_documents/calculate）、execute_tool_calls 查表分发（allowed_tools 白名单先查权限再执行，越权回灌 tool_not_allowed 并留痕；fail-closed）、片段归一化 _normalize_fragment（转义冒充系统标记的写法）、各工具执行体（AST 白名单安全计算器等）。新增工具 = TOOLS 加说明 + 写执行体 + 注册一行 |
 | `app/application/ui.py` | application | Gradio 界面（人的演示出口）、引用来源标注、会话历史管理 |
 | `app/application/api.py` | application | FastAPI 服务出口（程序的调用出口）：GET /api/health 探活、POST /api/chat SSE 流式问答（Basic 认证 + 独立限流 + Pydantic 请求校验），与 ui.py 共用 chain 的 Agent 核心，双出口零改动 |
 | `tests/eval_set.jsonl` | 测试 | 检索评估用例（库内命中/库外问题） |
+| `tests/guardrail_cases.jsonl` | 测试 | 输入护栏攻击样本集（注入话术应拦/相似正常话术不应拦，配 scripts/eval_guardrail.py 回归） |
 | `config` | 配置 | 敏感配置（gitignore，严禁提交） |
