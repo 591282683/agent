@@ -143,6 +143,61 @@ RERANK_CANDIDATES = int(_get("RERANK_CANDIDATES", "20"))  # rerank 前先粗召�
 # 反而白白消耗 token。问题改写和组装 prompt 共用这一个窗口大小。
 HISTORY_TURNS = int(_get("HISTORY_TURNS", "6"))
 
+# ---------- 成本配额与模型降级（商用化清单 1.3） ----------
+# DAILY_TOKEN_QUOTA：每个用户每日 token 配额，按该用户 LLM 实际消耗的
+#   total_tokens 累计（用户 = 用户名/IP，双出口传入；脚本直调不带 user 的
+#   调用统一计入 anonymous 桶）。0 = 不限（默认，向后兼容；只记账不拦人）。
+# 超限时入口直接拒答（fail-closed）+ 固定提示语 + kind=quota_blocked 留痕。
+# 为什么按用户而不是全局：配额的语义是「每个用户的用量上限」——一个用户
+# 用超不该把别人的额度吃光（全局配额下先到先得，等于鼓励抢跑）；限流已经
+# 是按用户分桶的，配额保持同一粒度才对得上「谁能用多少」的直觉。
+DAILY_TOKEN_QUOTA = int(_get("DAILY_TOKEN_QUOTA", "0"))
+
+# LLM_FALLBACK_MODELS：备用模型降级链（逗号分隔，按顺序依次尝试）。
+# 空 = 关闭降级（默认，行为与原来完全一致）。主模型重试耗尽仍失败时，
+# 才按这条链换模型重试；只在「值得重试」的故障上降级（429/超时/断连/5xx），
+# 4xx（密钥错、参数错）换模型也没用，直接抛错。
+# 注意：备用模型必须也走 OpenAI 兼容协议、且支持 Function Calling
+# （Agent 靠工具调用工作，不支持工具调用的模型会答非所问）。
+# 同一服务商的备用模型可直接填模型名（复用 LLM_BASE_URL/API_KEY）；
+# 暂不支持给每个备用模型单独配 base_url（出现需求再加）。
+LLM_FALLBACK_MODELS = [
+    m.strip() for m in _get("LLM_FALLBACK_MODELS", "").split(",") if m.strip()
+]
+
+# FALLBACK_COOLDOWN_FAILS / FALLBACK_COOLDOWN_SECONDS：备用模型熔断冷却。
+# 连续失败 FALLBACK_COOLDOWN_FAILS 次的模型，摘出 FALLBACK_COOLDOWN_SECONDS
+# 秒不再尝试（防止每次问答都在一个挂掉的模型上白白等完整轮重试超时）。
+# 冷却期过后自动恢复尝试（半开状态）。内存版，多实例部署时各自独立计数。
+FALLBACK_COOLDOWN_FAILS = int(_get("FALLBACK_COOLDOWN_FAILS", "3"))
+FALLBACK_COOLDOWN_SECONDS = int(_get("FALLBACK_COOLDOWN_SECONDS", "300"))
+
+# MODEL_PRICES：模型单价表，用于把 token 用量折算成成本（cost_usd）。
+# 格式：模型名=缓存命中价,缓存未命中价,输出价（均为每百万 token 的空闲时段
+#   基准价，货币单位自定、报表会原样汇总），多模型用 ; 分隔。
+# 为什么要按缓存拆分计价：DeepSeek 等服务商对「输入命中缓存」的部分按约
+#   1/50 的价格计费（usage 里带命中拆分，见 _cache_hit_tokens），Agent 多轮
+#   调用的固定前缀（SYSTEM_PROMPT + 工具表）命中率很高——用单一输入价会把
+#   成本算得严重虚高。
+# 时段定价说明：高峰时段约为空闲的 2 倍，当前版本不做时段折算——cost_usd
+#   按空闲基准价记，高峰期实际成本上界为记录值 ×2（将来要做只需加
+#   PEAK_PRICE_FACTOR + 时段窗口；配额判断只认 token 不认金额，此误差只影响报表）。
+# 缺价的模型 cost_usd 记 null——只记 null 不记 0，避免报表把「没配置单价」
+#   误读成「没花钱」。
+# 默认内置 deepseek-flash 的空闲基准价（数值来自官网价目表，价格会变动）；
+#   覆盖/追加其它模型：在根目录 config 文件加一行 MODEL_PRICES=...（优先级更高），
+#   注意用的是哪个 LLM_MODEL 就要配哪个模型名，否则 cost_usd 仍是 null。
+MODEL_PRICES: dict[str, tuple[float, float, float]] = {}
+for _item in _get("MODEL_PRICES", "deepseek-flash=0.02,1,4").split(";"):
+    if "=" in _item:
+        _name, _prices = _item.split("=", 1)
+        _parts = [p.strip() for p in _prices.split(",")]
+        if len(_parts) == 3:
+            try:
+                MODEL_PRICES[_name.strip()] = tuple(float(p) for p in _parts)
+            except ValueError:
+                pass  # 格式错的条目跳过：单价表错不该让服务起不来
+
 # ---------- 服务 ----------
 GRADIO_PORT = int(_get("GRADIO_PORT", "7860"))  # 网页界面的端口号
 
@@ -164,7 +219,11 @@ DOCS_DIR = PROJECT_ROOT / "data" / "docs"  # 放你自己的知识文档（md/tx
 CHROMA_DIR = PROJECT_ROOT / "data" / "chroma"  # ChromaDB 向量数据库的存储位置
 LOG_DIR = PROJECT_ROOT / "data" / "logs"  # 日志目录：运行日志 + 问答使用记录
 APP_LOG_FILE = LOG_DIR / "app.log"  # 运行日志（logging 输出，按大小自动滚动）
-USAGE_LOG_FILE = LOG_DIR / "usage.jsonl"  # 问答使用记录（每行一条 JSON：token 用量/耗时）
+# USAGE_LOG_DIR：问答使用记录（usage）按天分文件所在目录。
+# 文件名格式 usage_YYYY-MM-DD.jsonl，每天一个文件——单文件无限增长会撑爆
+# 磁盘且按天统计成本要全文件扫描；按天切分后「查昨天花了多少钱」直接读
+# 昨天的文件即可。旧版单文件 data/logs/usage.jsonl 保留为历史数据，不再写入。
+USAGE_LOG_DIR = LOG_DIR
 
 # SESSIONS_DB_PATH：会话持久化的 SQLite 文件路径。
 # 聊天历史按 session_id 存在这里，刷新页面/重连后对话不丢（清单 1.1）。

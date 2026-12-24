@@ -7,18 +7,47 @@
 #
 # 两类输出：
 #   1. 运行日志 data/logs/app.log：标准库 logging，终端也照常显示；
-#   2. 使用记录 data/logs/usage.jsonl：每行一条 JSON，记录每次问答 /
-#      LLM 调用的 token 用量与耗时，方便按天统计成本，也可喂给分析工具。
+#   2. 使用记录 data/logs/usage_YYYY-MM-DD.jsonl：按天一个文件，每行一条
+#      JSON，记录每次问答 / LLM 调用的 token 用量与耗时，方便按天统计成本，
+#      也可喂给分析工具。旧版单文件 usage.jsonl 保留为历史数据，不再写入。
+#
+# usage 记录的字段约定（所有 kind 共同遵守，改约定必须同步 quota.py 和
+# scripts/report_usage.py 的解析逻辑）：
+#   公共字段：kind（记录类型）、ts（写入时刻 ISO 格式）、trace_id（一次
+#     问答的串联键）、user（提问者用户名/IP；脚本直调不带 user 时为 null，
+#     配额按 anonymous 桶归集）；
+#   业务字段按 kind 扩展：
+#     llm_sync / llm_stream —— model、prompt_tokens、prompt_cache_hit_tokens
+#       （输入命中缓存的部分，与未命中相加=prompt_tokens，三段计价用）、
+#       completion_tokens、total_tokens、cost_usd（三段计价：命中×命中价 +
+#       未命中×未命中价 + 输出×输出价；缺单价记 null）、latency_s、retries、
+#       user（按用户配额结算与重建当日用量靠它过滤）；
+#     qa               —— question、mode、tool_rounds、hits、user；
+#     guardrail_blocked —— reason、question（截断前 100 字符）、user；
+#     quota_blocked     —— user（当日 token 已超配额）；
+#     llm_fallback      —— from、to（下一备用模型，链尾为 null）、error。
 #
 # 本文件属于 base 层：只做「写日志」这件基础设施的事，不含业务逻辑。
 
 import json
 import logging
+from datetime import date, datetime
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
 
-from app.base.config import APP_LOG_FILE, USAGE_LOG_FILE
+from app.base.config import APP_LOG_FILE, USAGE_LOG_DIR
 
 _configured = False  # 模块级标记，防止 setup_logging 被重复调用
+
+
+def usage_file_for(day: date) -> Path:
+    """返回某一天对应的 usage 文件路径：data/logs/usage_YYYY-MM-DD.jsonl。
+
+    单独拆出函数是因为它有两个调用方：log_usage 写当天的文件，
+    quota.py（配额器）和 report_usage.py 要按天读文件统计——
+    文件名规则只在这一处定义，改格式不会出现读写双方对不上的事故。
+    """
+    return USAGE_LOG_DIR / f"usage_{day.isoformat()}.jsonl"
 
 
 def setup_logging() -> None:
@@ -53,18 +82,20 @@ def setup_logging() -> None:
 
 
 def log_usage(record: dict) -> None:
-    """往 usage.jsonl 追加一条使用记录（每行一个 JSON 对象）。
+    """往当天的 usage_YYYY-MM-DD.jsonl 追加一条使用记录（每行一个 JSON）。
 
-    用途：统计每次问答/LLM 调用的 token 用量、耗时、重试次数等，
-    是成本核算和问题排查的依据（例如查"哪次提问检索效果差"）。
+    用途：统计每次问答/LLM 调用的 token 用量、耗时、成本、重试次数等，
+    是成本核算、配额结算和问题排查的依据。
+
+    统一补公共字段：没有 ts 的记录自动补写入时刻（ISO 格式）——调用方
+    不用各自传时间，也能保证字段一致；调用方显式传了 ts 则尊重它。
 
     注意：文件写失败（磁盘满、权限等）不能影响主流程——这里是
     「附加步骤」，失败只记一条日志警告，绝不抛给上层。
     """
     try:
-        USAGE_LOG_FILE.parent.mkdir(parents=True, exist_ok=True)
-        # 追加写 + 即时 flush：进程崩溃/重启也不丢最近一条记录
-        with open(USAGE_LOG_FILE, "a", encoding="utf-8") as f:
+        record.setdefault("ts", datetime.now().isoformat(timespec="seconds"))
+        with open(usage_file_for(date.today()), "a", encoding="utf-8") as f:
             f.write(json.dumps(record, ensure_ascii=False) + "\n")
             f.flush()
     except Exception as e:  # 记录失败不影响主流程（外部边界容错）

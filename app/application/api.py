@@ -97,7 +97,9 @@ def _rate_limited(func):
                 detail="提问太频繁了，请稍后再试。",
                 headers={"Retry-After": str(GRADIO_RATE_LIMIT_WINDOW)},
             )
-        return await func(request, body)
+        # 把认证得到的身份（用户名/IP）传给业务层：落 qa/拦截/配额等
+        # 入口级 usage 记录，供成本归属统计（与 ui.py 出口同一约定）
+        return await func(request, body, key)
 
     return wrapper
 
@@ -110,8 +112,8 @@ def health():
 
 @app.post("/api/chat")
 @_rate_limited
-async def chat(request: Request, body: ChatRequest):
-    """聊天接口（SSE 流式）。
+async def chat(request: Request, body: ChatRequest, user: str):
+    """聊天接口（SSE 流式）。user 是装饰器传入的提问者身份（用户名/IP）。
 
     SSE（Server-Sent Events）格式：响应是 text/event-stream，
     每条消息形如 `data: {...}\n\n`。逐条推送：
@@ -141,7 +143,7 @@ async def chat(request: Request, body: ChatRequest):
         """
         reply = ""  # 顺路累积本轮回答全文，供存档用（不额外消费一次流）
         try:
-            for item in answer_stream(body.question, history):
+            for item in answer_stream(body.question, history, user=user):
                 reply += item[0]  # item = (delta, hits)
                 q.put(item)
         except Exception as e:  # Agent 内部异常也要传出去，转成 SSE 错误事件

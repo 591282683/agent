@@ -124,11 +124,12 @@ app/
 | `app/base/reranker.py` | base | 可选交叉编码器精排模型的加载与缓存 |
 | `app/base/ratelimit.py` | base | 滑动窗口限流器（base 层基础设施，ui.py 与 api.py 两个出口共用） |
 | `app/base/sessions.py` | base | 会话持久化（SQLite 按 session_id 存取聊天历史，base 层基础设施；api.py 存档/接续，清洗在 api.py 做） |
+| `app/base/quota.py` | base | 每用户每日 token 配额器（成本「跳闸开关」，按用户名/IP 分桶，与限流器同粒度）：quota_allow(user) 超限 fail-closed 拒答（chain 入口在护栏之后查，DAILY_TOKEN_QUOTA=0 不限）、quota_add(user, tokens) 查后结算；事实源=当日 usage 文件按记录的 user 字段过滤（llm 记录带 user，无 user 归 anonymous 桶），内存计数器派生；自身故障 fail-open 放行+告警 |
 | `app/knowledge/store.py` | knowledge | ChromaDB 客户端单例 + 共享写锁 `write_lock` |
 | `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理（写路径持锁，同步维护 BM25 索引） |
 | `app/knowledge/bm25_index.py` | knowledge | BM25 关键词召回索引（内存倒排索引，jieba 分词；启动从 ChromaDB 全量构建、入库/删除时增量维护，ChromaDB 仍是唯一事实源） |
 | `app/knowledge/retriever.py` | knowledge | 混合检索：向量路 ∥ BM25 路 → RRF 按排名融合 → 距离阈值过滤 + 可选 rerank 精排 |
-| `app/application/chain.py` | application | Agent 大脑与出口：输入侧护栏（_validate_input 长度+注入黑名单秒拒，拦截写 guardrail_blocked 留痕到 usage.jsonl）、LLM 调用（超时+指数退避重试）、run_agent 循环编排（可选 allowed_tools 工具白名单透传工具层）、流式输出管道、引用验证、密钥脱敏、历史清洗 |
+| `app/application/chain.py` | application | Agent 大脑与出口：入口统一校验与配额（_validate_input 长度+注入黑名单秒拒写 guardrail_blocked 留痕 → quota_allow(user) 每用户每日 token 配额超限 fail-closed 拒答写 quota_blocked 留痕，trace_id 入口生成贯穿全链路、qa 与 llm 记录都带 user）、LLM 调用（超时+指数退避重试；重试耗尽按 LLM_FALLBACK_MODELS 降级换模型，只降 429/超时/断连/5xx，llm_fallback 留痕+冷却熔断；用量记录带 cost_usd（三段计价：缓存命中/未命中/输出，MODEL_PRICES 空闲基准价）、run_agent 循环编排（可选 allowed_tools 工具白名单透传工具层）、流式输出管道、引用验证、密钥脱敏、历史清洗 |
 | `app/application/tools.py` | application | 工具层：TOOLS 注册表（query_knowledge/list_documents/calculate）、execute_tool_calls 查表分发（allowed_tools 白名单先查权限再执行，越权回灌 tool_not_allowed 并留痕；fail-closed）、片段归一化 _normalize_fragment（转义冒充系统标记的写法）、各工具执行体（AST 白名单安全计算器等）。新增工具 = TOOLS 加说明 + 写执行体 + 注册一行 |
 | `app/application/ui.py` | application | Gradio 界面（人的演示出口）、引用来源标注、会话历史管理 |
 | `app/application/api.py` | application | FastAPI 服务出口（程序的调用出口）：GET /api/health 探活、POST /api/chat SSE 流式问答（Basic 认证 + 独立限流 + Pydantic 请求校验），与 ui.py 共用 chain 的 Agent 核心，双出口零改动 |

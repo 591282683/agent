@@ -116,6 +116,11 @@ def _stream_reply(history, request: gr.Request):
     """
     # 最后一条是刚发出去的用户问题
     question = _msg_text(history[-1]["content"])
+    # 提问者身份（用户名优先，未开登录退回 IP）：透传给 chain，
+    # 落在 qa/拦截/配额等入口级 usage 记录里，供成本归属统计
+    user = getattr(request, "username", None) or (
+        request.client.host if request.client else "anonymous"
+    )
     # 本轮之前的对话：传给 chain 用于「追问改写」和「组装带历史的 prompt」。
     # 先把每条消息的 content 统一还原成纯文本，chain 收到的才是干净的
     # messages 格式（Gradio 的归一化细节不出 UI 层）。
@@ -127,7 +132,7 @@ def _stream_reply(history, request: gr.Request):
     hits = []
     try:
         # 逐块接收 LLM 流式输出（把历史一起传下去，实现多轮对话）
-        for delta, hits in answer_stream(question, prior):
+        for delta, hits in answer_stream(question, prior, user=user):
             reply += delta
             history[-1]["content"] = reply
             yield history  # 推送到网页 → 打字机效果
