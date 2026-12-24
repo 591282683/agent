@@ -2,3 +2,5 @@ chromadb
 sentence-transformers
 gradio
 openai
+fastapi
+uvicorn

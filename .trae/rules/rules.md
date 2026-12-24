@@ -122,11 +122,13 @@ app/
 | `app/base/config.py` | base | 读取根目录 `config` 文件 + 环境变量，暴露全部可调参数 |
 | `app/base/embeddings.py` | base | 加载本地 SentenceTransformer，提供统一的 `embed_fn` |
 | `app/base/reranker.py` | base | 可选交叉编码器精排模型的加载与缓存 |
+| `app/base/ratelimit.py` | base | 滑动窗口限流器（base 层基础设施，ui.py 与 api.py 两个出口共用） |
 | `app/knowledge/store.py` | knowledge | ChromaDB 客户端单例 + 共享写锁 `write_lock` |
 | `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理 |
 | `app/knowledge/retriever.py` | knowledge | 向量检索 + 距离阈值过滤 + 可选 rerank 精排 |
 | `app/application/chain.py` | application | Agent 大脑与出口：LLM 调用（超时+指数退避重试）、run_agent 循环编排、流式输出管道、引用验证、密钥脱敏、历史清洗 |
 | `app/application/tools.py` | application | 工具层：TOOLS 注册表（query_knowledge/list_documents/calculate）、execute_tool_calls 查表分发、各工具执行体（AST 白名单安全计算器等）。新增工具 = TOOLS 加说明 + 写执行体 + 注册一行 |
-| `app/application/ui.py` | application | Gradio 界面、引用来源标注、会话历史管理 |
+| `app/application/ui.py` | application | Gradio 界面（人的演示出口）、引用来源标注、会话历史管理 |
+| `app/application/api.py` | application | FastAPI 服务出口（程序的调用出口）：GET /api/health 探活、POST /api/chat SSE 流式问答（Basic 认证 + 独立限流 + Pydantic 请求校验），与 ui.py 共用 chain 的 Agent 核心，双出口零改动 |
 | `tests/eval_set.jsonl` | 测试 | 检索评估用例（库内命中/库外问题） |
 | `config` | 配置 | 敏感配置（gitignore，严禁提交） |
