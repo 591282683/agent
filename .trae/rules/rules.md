@@ -63,7 +63,7 @@ app/
 
 - **先读后改**：修改任何文件前必须先读完整上下文，禁止凭猜测改代码；改 `chain.py` 前必须确认 `retriever.py`、`embeddings.py` 的接口没有变化
 - **最小改动**：只改与任务直接相关的代码；顺手重构、顺手优化、顺手改格式都是禁止的
-- **不顺手升级**：不主动升级 `requirements.txt` 中的依赖版本，除非任务明确要求
+- **不顺手升级**：不主动升级依赖版本，除非任务明确要求；依赖分两层文件——`requirements.in` 是意图层（人改），`requirements.txt` 是 uv 生成的锁定层（**禁止手改**），改依赖流程：改 `.in` → `uv pip compile requirements.in -o requirements.txt --python .venv/bin/python` → 两文件一起提交
 - **不删注释**：修改函数时保留原有的中文注释结构，新增逻辑补对应注释；注释与代码不一致时以更新后的代码为准同步修改注释
 - **保持接口稳定**：`answer_stream(question, history)` 产出 `(delta, hits)` 的生成器协议、`retrieve()` 的返回字段（text/filename/source/chunk_index/distance）是上下游依赖的契约，改动前必须同步检查所有调用方
 - 用户没要求的东西不写：不主动加测试框架、CI、Docker、type stubs 等
@@ -136,3 +136,5 @@ app/
 | `tests/eval_set.jsonl` | 测试 | 检索评估用例（库内命中/库外问题） |
 | `tests/guardrail_cases.jsonl` | 测试 | 输入护栏攻击样本集（注入话术应拦/相似正常话术不应拦，配 scripts/eval_guardrail.py 回归） |
 | `config` | 配置 | 敏感配置（gitignore，严禁提交） |
+| `requirements.in` | 配置 | 依赖「意图层」（人改）：直接依赖 + 版本范围 + 用途注释 |
+| `requirements.txt` | 配置 | 依赖「锁定层」（uv 生成，勿手改）：直接+传递依赖全量 `==` 精确版本；当前锁定 macOS arm64 + Python 3.12 |

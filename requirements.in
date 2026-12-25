@@ -1,0 +1,31 @@
+# 依赖「意图层」：人读、人改，只写直接依赖 + 版本范围。
+#
+# 为什么不直接改 requirements.txt：.txt 是全量锁定产物（所有直接+传递依赖 ==
+# 精确版本），由 uv 根据本文件自动生成，**禁止手改**。改依赖的正确姿势：
+#   1. 编辑本文件（增删依赖、调整版本范围）
+#   2. 重新编译锁定：~/.local/bin/uv pip compile requirements.in -o requirements.txt --python .venv/bin/python
+#   3. 两个文件一起提交
+# 安装仍用：pip install -r requirements.txt（或 uv pip install -r requirements.txt）
+#
+# 版本范围约定：下界 = 当前实测通过的最低版本，上界 = 下一个主版本——
+# 留出小版本升级空间，但防止未来重编译时被静默拉进破坏性大版本。
+# 注意：当前锁定只覆盖「macOS arm64 + Python 3.12」（在哪个平台编译就锁哪个
+# 平台）；将来上 Linux/Docker 部署时需在目标环境重编译，或改用 uv 的
+# --universal 模式。
+
+# ---------- 知识库与检索 ----------
+chromadb>=1.5,<2            # 向量数据库（唯一事实源，按 filter/file_md5 增量维护）
+sentence-transformers>=6,<7 # 本地 embedding 模型（严禁上云 embedding）
+
+# ---------- 问答链路 ----------
+openai>=3,<4                # OpenAI 兼容 LLM 客户端（只走 chat.completions.create）
+rank-bm25>=0.2,<1           # BM25 关键词召回（混合检索的关键词路）
+jieba>=0.42,<1              # 中文分词（BM25 索引入库与查询分词）
+
+# ---------- 服务出口 ----------
+gradio>=6,<7                # Gradio 界面（人的演示出口）
+fastapi>=0.141,<1           # FastAPI 服务框架（程序调用出口 /api/chat SSE）
+uvicorn>=0.53,<1            # ASGI 服务器（跑 FastAPI）
+
+# ---------- 基础设施 ----------
+redis>=5.0,<7               # 滑动窗口限流共享存储（多实例共享同一配额）
