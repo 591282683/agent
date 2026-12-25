@@ -32,15 +32,18 @@ from app.base.config import (
     GRADIO_USER,
 )
 from app.base.logging import setup_logging
-from app.base.ratelimit import SlidingWindowLimiter
+from app.base.ratelimit import RedisSlidingWindowLimiter
 from app.base.sessions import load_history, save_history  # 会话持久化（base 层基础设施）
 
 setup_logging()  # uvicorn 直接加载本模块时不经过 main.py，日志要在这里配置
 
 app = FastAPI(title="Personal Knowledge Agent API", version="1.0.0")
 
-# API 出口独立限流：与 Gradio 分开计数（界面点一下和脚本打一波不该互相挤占额度）
-_api_limiter = SlidingWindowLimiter(GRADIO_RATE_LIMIT_MAX, GRADIO_RATE_LIMIT_WINDOW)
+# API 出口独立限流：与 Gradio 分开计数（界面点一下和脚本打一波不该互相挤占额度）；
+# 计数存 Redis（多实例共享同一窗口），namespace="api" 与 Gradio 出口互相隔离
+_api_limiter = RedisSlidingWindowLimiter(
+    GRADIO_RATE_LIMIT_MAX, GRADIO_RATE_LIMIT_WINDOW, namespace="api"
+)
 
 
 class ChatRequest(BaseModel):
@@ -86,20 +89,24 @@ def _rate_limited(func):
     """API 限流装饰器：按用户/IP 查滑动窗口，超限返回 429（含 Retry-After 头）。
 
     与 ui.py 的装饰器思路一致：限流与业务解耦，谁要限流挂一个 @ 就行。
+
+    为什么身份走 request.state 而不是函数参数：functools.wraps 会让 FastAPI
+    按原函数签名解析依赖，若身份是原函数的参数，FastAPI 会把它当 query 参数
+    注入并传给 wrapper（wrapper 不接受该参数 → TypeError）。放进 request.state
+    既不在签名里（FastAPI 不会碰它），又能原样带到业务函数。
     """
 
     @functools.wraps(func)
     async def wrapper(request: Request, body: ChatRequest):
         key = _require_auth(request)
+        request.state.user = key  # 提问者身份（用户名/IP），业务函数从这里取
         if not _api_limiter.allow(key):
             raise HTTPException(
                 status_code=429,
                 detail="提问太频繁了，请稍后再试。",
                 headers={"Retry-After": str(GRADIO_RATE_LIMIT_WINDOW)},
             )
-        # 把认证得到的身份（用户名/IP）传给业务层：落 qa/拦截/配额等
-        # 入口级 usage 记录，供成本归属统计（与 ui.py 出口同一约定）
-        return await func(request, body, key)
+        return await func(request, body)
 
     return wrapper
 
@@ -112,11 +119,11 @@ def health():
 
 @app.post("/api/chat")
 @_rate_limited
-async def chat(request: Request, body: ChatRequest, user: str):
-    """聊天接口（SSE 流式）。user 是装饰器传入的提问者身份（用户名/IP）。
+async def chat(request: Request, body: ChatRequest):
+    """聊天接口（SSE 流式）。提问者身份（用户名/IP）由限流装饰器写入 request.state.user。
 
     SSE（Server-Sent Events）格式：响应是 text/event-stream，
-    每条消息形如 `data: {...}\n\n`。逐条推送：
+    每条消息形如 `data: {...}\\n\\n`。逐条推送：
       {"delta": "文字片段"}          —— 增量回答（打字机）
       {"citations": ["xx.md", ...]}  —— 收尾：本次回答引用的来源文件
       data: [DONE]                   —— 结束标记（对齐 OpenAI 惯例）
@@ -124,6 +131,8 @@ async def chat(request: Request, body: ChatRequest, user: str):
     为什么用 StreamingResponse 而不是一次性返回：与 Gradio 出口同一理由——
     第一个字 1 秒内可见；调用方（前端/网关）也能尽早开始渲染。
     """
+    # 提问者身份落 qa/拦截/配额等入口级 usage 记录，供成本归属统计（与 ui.py 出口同一约定）
+    user = request.state.user
     # 归一化历史：只保留 role/content，防调用方塞入 role:tool 等内部消息越权
     history = [
         {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}

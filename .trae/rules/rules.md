@@ -122,7 +122,7 @@ app/
 | `app/base/config.py` | base | 读取根目录 `config` 文件 + 环境变量，暴露全部可调参数 |
 | `app/base/embeddings.py` | base | 加载本地 SentenceTransformer，提供统一的 `embed_fn` |
 | `app/base/reranker.py` | base | 可选交叉编码器精排模型的加载与缓存 |
-| `app/base/ratelimit.py` | base | 滑动窗口限流器（base 层基础设施，ui.py 与 api.py 两个出口共用） |
+| `app/base/ratelimit.py` | base | Redis 滑动窗口限流器（base 层基础设施，ui.py 与 api.py 两个出口共用）：ZSET + Lua 原子脚本（清窗→计数→记录→EXPIRE 一次往返，Redis TIME 服务端时钟），key=rate:{namespace}:{key}（gradio/api namespace 隔离），多实例共享同一窗口；Redis 不可用纯 fail-open 放行 + 告警（无内存回退，故障期失去限流保护） |
 | `app/base/sessions.py` | base | 会话持久化（SQLite 按 session_id 存取聊天历史，base 层基础设施；api.py 存档/接续，清洗在 api.py 做） |
 | `app/base/quota.py` | base | 每用户每日 token 配额器（成本「跳闸开关」，按用户名/IP 分桶，与限流器同粒度）：quota_allow(user) 超限 fail-closed 拒答（chain 入口在护栏之后查，DAILY_TOKEN_QUOTA=0 不限）、quota_add(user, tokens) 查后结算；事实源=当日 usage 文件按记录的 user 字段过滤（llm 记录带 user，无 user 归 anonymous 桶），内存计数器派生；自身故障 fail-open 放行+告警 |
 | `app/knowledge/store.py` | knowledge | ChromaDB 客户端单例 + 共享写锁 `write_lock` |

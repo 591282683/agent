@@ -23,11 +23,14 @@ from app.base.config import (
     GRADIO_RATE_LIMIT_WINDOW,
     GRADIO_USER,
 )
-from app.base.ratelimit import SlidingWindowLimiter  # 限流器已提取到 base 层供双出口共用
+from app.base.ratelimit import RedisSlidingWindowLimiter  # 限流器在 base 层，双出口共用（计数存 Redis）
 
 
-# 全界面共用一个限流器实例：内部按 key 分桶，不同用户互不干扰
-_rate_limiter = SlidingWindowLimiter(GRADIO_RATE_LIMIT_MAX, GRADIO_RATE_LIMIT_WINDOW)
+# 全界面共用一个限流器实例：内部按 key 分桶，不同用户互不干扰；
+# namespace="gradio" 与 api 出口分开计数（同一个 Redis，各记各的窗口）
+_rate_limiter = RedisSlidingWindowLimiter(
+    GRADIO_RATE_LIMIT_MAX, GRADIO_RATE_LIMIT_WINDOW, namespace="gradio"
+)
 
 
 def _check_auth(username: str, password: str) -> bool:

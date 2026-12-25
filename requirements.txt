@@ -6,3 +6,4 @@ fastapi
 uvicorn
 rank-bm25
 jieba
+redis>=5.0,<7

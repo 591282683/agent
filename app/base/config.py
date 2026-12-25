@@ -214,6 +214,20 @@ GRADIO_PASSWORD = _get("GRADIO_PASSWORD", "")
 GRADIO_RATE_LIMIT_MAX = int(_get("GRADIO_RATE_LIMIT_MAX", "6"))
 GRADIO_RATE_LIMIT_WINDOW = int(_get("GRADIO_RATE_LIMIT_WINDOW", "60"))
 
+# ---------- Redis（限流外置，商用化清单 1.2） ----------
+# REDIS_URL：滑动窗口限流的共享存储。多实例/多 worker 部署时，进程内存限流
+#   各管各的（总限流 = 单实例上限 × 实例数，形同虚设），计数必须外置到 Redis，
+#   任意实例的判定结果才一致。默认指向本机 Redis（brew services start redis
+#   或 docker run -d -p 6379:6379 redis）。
+#   注意：限流器对 Redis 不可用是「纯 fail-open」（放行 + 告警日志，见
+#   ratelimit.py）——Redis 挂了服务不会 500，但限流保护同时失效，告警是
+#   唯一发现手段，生产环境必须把 app.log 里的 ratelimit 告警接进监控。
+REDIS_URL = _get("REDIS_URL", "redis://localhost:6379/0")
+
+# REDIS_TIMEOUT_SECONDS：单次 Redis 命令的连接/读写超时（秒）。限流在每个
+#   请求的必经路径上，Redis 卡住不能拖垮主请求——超时后走 fail-open 放行。
+REDIS_TIMEOUT_SECONDS = int(_get("REDIS_TIMEOUT_SECONDS", "1"))
+
 # ---------- 数据目录 ----------
 DOCS_DIR = PROJECT_ROOT / "data" / "docs"  # 放你自己的知识文档（md/txt）
 CHROMA_DIR = PROJECT_ROOT / "data" / "chroma"  # ChromaDB 向量数据库的存储位置
