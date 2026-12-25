@@ -25,7 +25,17 @@
 #     qa               —— question、mode、tool_rounds、hits、user；
 #     guardrail_blocked —— reason、question（截断前 100 字符）、user；
 #     quota_blocked     —— user（当日 token 已超配额）；
-#     llm_fallback      —— from、to（下一备用模型，链尾为 null）、error。
+#     llm_fallback      —— from、to（下一备用模型，链尾为 null）、error；
+#     cache_hit         —— level（exact 精确层 / semantic 语义层）、question
+#       （独立改写后的缓存 key，截断留痕）、saved_tokens（本次省下的 token）、
+#       saved_cost_usd（省下的美元成本，缺单价 null）、model、user、
+#       similarity（仅 semantic：与命中条目的余弦相似度）；
+#     cache_verify      —— 语义候选命中前校验留痕：question（本次标准问句，截断）、
+#       cached_question（缓存条目标准问句，截断）、verdict（yes 放行 / no 判定不等价 /
+#       invalid 输出不合规 / error 调用失败 / rule_reject 规则守卫拦下）、accepted
+#       （是否放行回放）、similarity（rule_reject 时的候选余弦）、conflicts（仅
+#       rule_reject：冲突槽位名列表）、user；校验调用本身的 token 用量仍记
+#       llm_sync（并 quota_add 计入每日配额，不因校验绕过配额）。
 #
 # 本文件属于 base 层：只做「写日志」这件基础设施的事，不含业务逻辑。
 

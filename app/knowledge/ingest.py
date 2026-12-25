@@ -13,6 +13,7 @@ import hashlib  # 计算 MD5 哈希（指纹）
 import re       # 正则表达式，用来清理文本
 from pathlib import Path
 
+from app.base import answer_cache  # 知识库内容变化时让 LLM 响应缓存失效
 from app.base.config import (
     CHUNK_SIZE,
     CHUNK_OVERLAP,
@@ -150,6 +151,9 @@ def ingest_file(path: Path, embed_fn) -> int:
         text = path.read_text(encoding="utf-8", errors="ignore")  # errors=ignore 防止个别乱码字符导致崩溃
         chunks = _chunk_text(text)
         if not chunks:
+            if old:
+                # 文件变空了：旧片段已删，缓存里可能还引用着已删内容，立即失效
+                answer_cache.invalidate()
             return 0  # 空文件
 
         # 生成每个 chunk 的唯一 ID：文件hash前8位-序号
@@ -167,6 +171,8 @@ def ingest_file(path: Path, embed_fn) -> int:
         collection.add(ids=ids, documents=chunks, metadatas=metadatas, embeddings=embed_fn(chunks))
         # 关键词索引同步加入新片段（原文分词入倒排表，见 bm25_index.py）
         bm25_index.add_chunks(ids, chunks, metadatas)
+        # 知识库内容变了：旧答案（含引用片段）全部失效（版本号 +1 + 清旧命名空间）
+        answer_cache.invalidate()
         return len(chunks)
 
 
@@ -258,6 +264,9 @@ def sync_docs(embed_fn) -> dict:
                 collection.delete(where={"source": src})
                 bm25_index.remove_file(src)  # 关键词索引同步清掉残留片段
             cleaned.add(src)
+    if cleaned:
+        # 有文件被清理：旧答案缓存可能引用已删文档，统一失效一次（不逐个文件做）
+        answer_cache.invalidate()
 
     # 返回统计信息（供界面/启动日志显示）
     return {"new_chunks": added, "skipped_files": skipped, "removed_sources": len(cleaned)}

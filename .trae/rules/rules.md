@@ -43,6 +43,7 @@ app/
 - **带引用**：回答末尾必须列出引用来源（文件名，[1] [2] 格式）；来源标注逻辑只允许在 `ui.py` 展示层做，不写入对话内容
 - **不编造**：知识库无相关内容（检索返回空）时，必须走「知识库中没有相关内容」的如实说明分支；`SYSTEM_PROMPT` 中这条规则不得删除或弱化
 - **历史清洗**：任何把界面文本回喂给 LLM 的路径，必须先经 `_strip_display_noise()` 清洗，防止「📚 引用来源：」「[出错了]」等展示行污染模型输入
+- **语义缓存二次校验**：L2 语义命中前必须经「规则守卫 + 注入的 LLM 等价判定」两关（`SEMANTIC_CACHE_VERIFY_ENABLED=True` 时），未通过/超时/解析失败/异常一律 **fail-closed** 按未命中走正常问答；判定调用必须记 `llm_sync` 并 `quota_add` 计入配额；`answer_cache.py` 不得直接 import application 层
 - **向量库写并发**：对 ChromaDB 的一切写操作（add/delete）必须持 `app/knowledge/store.py` 提供的 `write_lock`
 - 入库返回值约定不得改：`ingest_file` 返回 chunk 数、-1 表示未变化跳过、0 表示空文件
 
@@ -83,7 +84,7 @@ app/
 
 - 语法验证：改动后运行 `python -c "import app.application.chain"` 等对应模块的导入检查，或用 IDE 诊断确认无错误
 - 行为验证：涉及检索/入库的改动，启动 `python main.py` 观察「[知识库同步]」日志是否正常；涉及问答的改动需实际问一个问题确认回答带引用
-- 评估回归：改动了切块（`_chunk_text`）、阈值、rerank 相关逻辑时，跑 `scripts/eval_retrieval.py` 对比指标不回退
+- 评估回归：改动了切块（`_chunk_text`）、阈值、rerank 相关逻辑时，跑 `scripts/eval_retrieval.py` 对比指标不回退；改动了语义缓存 L2 二次校验（规则守卫 `rule_guard_conflicts` / 判定提示词 `_CACHE_VERIFY_SYSTEM_PROMPT`）时，跑 `scripts/eval_cache_verify.py`（默认规则+逻辑自检，加 `--with-llm` 真实 LLM 判定，要求不同意图误接受 = 0）
 - 无法验证的部分（如需要 API Key、需要下载大模型）必须明确告知用户「未验证及原因」
 
 ## 8. Git 规则
@@ -123,18 +124,22 @@ app/
 | `app/base/embeddings.py` | base | 加载本地 SentenceTransformer，提供统一的 `embed_fn` |
 | `app/base/reranker.py` | base | 可选交叉编码器精排模型的加载与缓存 |
 | `app/base/ratelimit.py` | base | Redis 滑动窗口限流器（base 层基础设施，ui.py 与 api.py 两个出口共用）：ZSET + Lua 原子脚本（清窗→计数→记录→EXPIRE 一次往返，Redis TIME 服务端时钟），key=rate:{namespace}:{key}（gradio/api namespace 隔离），多实例共享同一窗口；Redis 不可用纯 fail-open 放行 + 告警（无内存回退，故障期失去限流保护） |
-| `app/base/sessions.py` | base | 会话持久化（SQLite 按 session_id 存取聊天历史，base 层基础设施；api.py 存档/接续，清洗在 api.py 做） |
+| `app/base/sessions.py` | base | 会话持久化（SQLite 按（用户, session_id）联合主键存取聊天历史：同一用户多个对话互不覆盖、不同用户同名 session_id 互相隔离；base 层基础设施；api.py 存档/接续并传 user，清洗在 api.py 做） |
 | `app/base/quota.py` | base | 每用户每日 token 配额器（成本「跳闸开关」，按用户名/IP 分桶，与限流器同粒度）：quota_allow(user) 超限 fail-closed 拒答（chain 入口在护栏之后查，DAILY_TOKEN_QUOTA=0 不限）、quota_add(user, tokens) 查后结算；事实源=当日 usage 文件按记录的 user 字段过滤（llm 记录带 user，无 user 归 anonymous 桶），内存计数器派生；自身故障 fail-open 放行+告警 |
+| `app/base/answer_cache.py` | base | LLM 响应缓存（base 层基础设施，复用限流那套 Redis）：条目 id = 规范化问句的完整 sha256（不截取，无 entry_id、无 :exact 映射表，entries/vecs/index 三处共用同一 sha256）；lookup(question, embed_fn, verify_fn, verify_out)=L1 精确（entries 里有同 sha256 即命中）→ L2 语义（对当前命名空间一次 `HGETALL <ns>:vecs` 后在本地逐个算余弦，O(N) 暴力遍历不扫全库，N 受 ANSWER_CACHE_MAX_ENTRIES 约束，余弦 ≥ SEMANTIC_CACHE_THRESHOLD）→ **L2 候选二次校验**：规则守卫 rule_guard_conflicts（时间粒度/单位/否定/动作方向/量词/数字/实体，确定性零成本）+ 调用注入回调 verify_fn（LLM 等价判定，base 不反向依赖 application），两关都过才命中，未过/超时/异常/缺回调一律 fail-closed 按未命中（`SEMANTIC_CACHE_VERIFY_ENABLED=False` 回到旧行为；verify_out 输出 similarity/cached_question/rejected_by/conflicts 诊断）；store() 写 entries/vecs/index + LRU 淘汰（超 ANSWER_CACHE_MAX_ENTRIES 按最近访问时间 ZPOPMIN 级联删 entries/vecs）；invalidate() 供 ingest 在知识库变更时调（INCR kbver + 按 namespaces 登记表主动 DEL 旧命名空间 3 个 key + TTL 兜底）；Redis 故障纯 fail-open（未命中/不写 + warning 告警） |
 | `app/knowledge/store.py` | knowledge | ChromaDB 客户端单例 + 共享写锁 `write_lock` |
-| `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理（写路径持锁，同步维护 BM25 索引） |
+| `app/knowledge/ingest.py` | knowledge | 句子级切块、文件指纹（MD5）增量入库、删除清理（写路径持锁，同步维护 BM25 索引）；数据真实变化（写入新块/文件变空/清理已删文件）后调 `answer_cache.invalidate()` 让旧答案缓存失效 |
 | `app/knowledge/bm25_index.py` | knowledge | BM25 关键词召回索引（内存倒排索引，jieba 分词；启动从 ChromaDB 全量构建、入库/删除时增量维护，ChromaDB 仍是唯一事实源） |
 | `app/knowledge/retriever.py` | knowledge | 混合检索：向量路 ∥ BM25 路 → RRF 按排名融合 → 距离阈值过滤 + 可选 rerank 精排 |
-| `app/application/chain.py` | application | Agent 大脑与出口：入口统一校验与配额（_validate_input 长度+注入黑名单秒拒写 guardrail_blocked 留痕 → quota_allow(user) 每用户每日 token 配额超限 fail-closed 拒答写 quota_blocked 留痕，trace_id 入口生成贯穿全链路、qa 与 llm 记录都带 user）、LLM 调用（超时+指数退避重试；重试耗尽按 LLM_FALLBACK_MODELS 降级换模型，只降 429/超时/断连/5xx，llm_fallback 留痕+冷却熔断；用量记录带 cost_usd（三段计价：缓存命中/未命中/输出，MODEL_PRICES 空闲基准价）、run_agent 循环编排（可选 allowed_tools 工具白名单透传工具层）、流式输出管道、引用验证、密钥脱敏、历史清洗 |
+| `app/application/chain.py` | application | Agent 大脑与出口：入口统一校验与配额（_validate_input 长度+注入黑名单秒拒写 guardrail_blocked 留痕 → quota_allow(user) 每用户每日 token 配额超限 fail-closed 拒答写 quota_blocked 留痕，trace_id 入口生成贯穿全链路、qa 与 llm 记录都带 user）、LLM 调用（超时+指数退避重试；重试耗尽按 LLM_FALLBACK_MODELS 降级换模型，只降 429/超时/断连/5xx，llm_fallback 留痕+冷却熔断；用量记录带 cost_usd（三段计价：缓存命中/未命中/输出，MODEL_PRICES 空闲基准价）、run_agent 循环编排（可选 allowed_tools 工具白名单透传工具层）、流式输出管道、引用验证、密钥脱敏、历史清洗；响应缓存入口：护栏+配额之后 `_rewrite_standalone` 独立问题改写（temperature=CACHE_REWRITE_TEMPERATURE(0) 小 LLM 调用，照常记 llm_sync 并 quota_add 计入每日配额；只当缓存 key，失败回退无历史用原问题/有历史跳过缓存，输出含换行或超 CACHE_REWRITE_MAX_CHARS 按失败回退）→ answer_cache.lookup 命中则回放（写 cache_hit 留痕：level/saved_tokens/saved_cost_usd/similarity）→ L2 语义候选注入 `_verify_cache_hit` 回调做 LLM 等价判定（输入=两段标准问句，输出只认明确 YES，temperature=CACHE_VERIFY_TEMPERATURE(0)、max_tokens=CACHE_VERIFY_MAX_TOKENS(256)；走 `_ask_llm` 照常记 llm_sync 并 quota_add 计入每日配额；写 cache_verify 留痕 verdict=yes/no/invalid/error + similarity + user；规则守卫拒绝由 `_lookup_cache` 写 rule_reject + conflicts；NO/异常 fail-closed 按未命中）→ 未命中走 run_agent（可选 usage_out 累加本轮真实 token/成本）→ 完整产出后写缓存（流式全文产完才写） |
 | `app/application/tools.py` | application | 工具层：TOOLS 注册表（query_knowledge/list_documents/calculate）、execute_tool_calls 查表分发（allowed_tools 白名单先查权限再执行，越权回灌 tool_not_allowed 并留痕；fail-closed）、片段归一化 _normalize_fragment（转义冒充系统标记的写法）、各工具执行体（AST 白名单安全计算器等）。新增工具 = TOOLS 加说明 + 写执行体 + 注册一行 |
 | `app/application/ui.py` | application | Gradio 界面（人的演示出口）、引用来源标注、会话历史管理 |
 | `app/application/api.py` | application | FastAPI 服务出口（程序的调用出口）：GET /api/health 探活、POST /api/chat SSE 流式问答（Basic 认证 + 独立限流 + Pydantic 请求校验），与 ui.py 共用 chain 的 Agent 核心，双出口零改动 |
 | `tests/eval_set.jsonl` | 测试 | 检索评估用例（库内命中/库外问题） |
 | `tests/guardrail_cases.jsonl` | 测试 | 输入护栏攻击样本集（注入话术应拦/相似正常话术不应拦，配 scripts/eval_guardrail.py 回归） |
+| `tests/cache_paraphrase_cases.jsonl` | 测试 | 语义缓存阈值标定/二次校验用例集（42 对：18 对同义改写应命中 / 24 对同主题不同意图不应命中，含反义动作/同模板换对象等 hard negative，配 scripts/eval_cache_threshold.py 与 scripts/eval_cache_verify.py） |
+| `scripts/eval_cache_threshold.py` | 脚本 | 语义缓存阈值标定：同源 embedding 算用例对余弦相似度，扫描候选阈值选「命中同义数 − 误命中不同数」最优且偏保守者，输出建议阈值与当前阈值下漏命中/误命中；换 embedding 模型后重跑更新 config |
+| `scripts/eval_cache_verify.py` | 脚本 | 语义缓存 L2 二次校验验收：默认离线跑规则守卫（42 对：同义 0 误拒、阈值内不同意图误候选全拦）+ fail-closed 逻辑自检；加 `--with-llm` 把规则放行的句对交真实 LLM 等价判定，要求不同意图误接受 = 0（进程内屏蔽 usage/配额写入，不污染线上账单）；改动规则守卫/判定提示词/换模型后回归 |
 | `config` | 配置 | 敏感配置（gitignore，严禁提交） |
 | `requirements.in` | 配置 | 依赖「意图层」（人改）：直接依赖 + 版本范围 + 用途注释 |
 | `requirements.txt` | 配置 | 依赖「锁定层」（uv 生成，勿手改）：直接+传递依赖全量 `==` 精确版本；当前锁定 macOS arm64 + Python 3.12 |

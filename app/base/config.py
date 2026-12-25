@@ -228,6 +228,75 @@ REDIS_URL = _get("REDIS_URL", "redis://localhost:6379/0")
 #   请求的必经路径上，Redis 卡住不能拖垮主请求——超时后走 fail-open 放行。
 REDIS_TIMEOUT_SECONDS = int(_get("REDIS_TIMEOUT_SECONDS", "1"))
 
+# ---------- LLM 响应缓存（商用化清单 1.2 收尾） ----------
+# 与限流共用上面这套 Redis（REDIS_URL / REDIS_TIMEOUT_SECONDS），实现见
+# app/base/answer_cache.py。缓存是「附加步骤」：Redis 不可用时 fail-open
+# （按未命中继续正常问答 + 告警日志），不影响主流程。
+# ANSWER_CACHE_ENABLED：缓存总开关（1=开，0=关）。关闭后不查不写、也不做
+#   下面的「独立问题改写」——完全不产生额外 LLM 调用。
+ANSWER_CACHE_ENABLED = _get("ANSWER_CACHE_ENABLED", "1") == "1"
+
+# SEMANTIC_CACHE_ENABLED：L2 语义层开关（1=开）。L1 精确层始终生效（规范化后
+#   文本哈希一致即命中）；L2 在 L1 未命中时再按向量相似度找最相近的已缓存问题。
+#   关掉后只剩精确匹配：只省「一字不差再问一遍」的钱，同义改写问法不再命中。
+SEMANTIC_CACHE_ENABLED = _get("SEMANTIC_CACHE_ENABLED", "1") == "1"
+
+# SEMANTIC_CACHE_THRESHOLD：L2 语义层命中阈值（余弦相似度，越大越严格）。
+#   低于阈值宁可当未命中走正常问答（答错/答非所问的代价 > 省一次 LLM 调用）。
+#   标定方法：scripts/eval_cache_threshold.py 在 tests/cache_paraphrase_cases.jsonl
+#   （同义改写应命中 / 近似但不同的问题不应命中）上算相似度分布，选「命中同义数
+#   - 误命中不同数」最优且偏保守的阈值。当前保持 0.86（不按业界常见 0.8 降）：
+#   bge-small-zh-v1.5 实测扩到 18 同义 / 24 不同后，同义命中 6/18、不同误命中 3/24，
+#   且不同意图最高分可达 0.9467（「每天最多能问多少次」vs「每分钟最多能问多少次」）
+#   ——固定阈值无法把模板化近似句完全分开，抬到 0.9 仍误命中且命中降到 3/18；
+#   换 embedding 模型 / 增删用例要重标。
+#   注意：现在命中前还有「规则守卫 + LLM 等价判定」二次校验
+#   （SEMANTIC_CACHE_VERIFY_ENABLED），阈值可保持不动。
+SEMANTIC_CACHE_THRESHOLD = float(_get("SEMANTIC_CACHE_THRESHOLD", "0.86"))
+
+# SEMANTIC_CACHE_VERIFY_ENABLED：L2 语义候选「命中前二次校验」开关（1=开，默认）。
+#   为什么需要：固定阈值 0.86 仍会把「每天 vs 每分钟」「启用 vs 关闭」「embedding
+#   vs LLM」这类模板近似句判成候选（实测相似度最高 0.9467），单靠调阈值分不开。
+#   开启后候选必须依次过两关：
+#     ① 规则守卫（base/answer_cache.py，确定性代码）：比对数字/时间粒度/单位/
+#        否定/动作方向/英文专有名词/数量限定词等约束槽位，出现冲突直接拒绝；
+#     ② LLM 等价判定（chain.py 注入回调）：temperature=0 的小调用只输出 YES/NO，
+#        判断意图与约束是否一致，仅明确 YES 才回放。
+#   未通过 / 超时 / 解析失败一律 fail-closed 按未命中走正常问答（宁可漏命中不答错）；
+#   判定调用照常记 llm_sync 并 quota_add 计入用户每日配额。
+#   关闭 = 回到「过阈值即回放」的单阈值行为（对照实验用）。
+SEMANTIC_CACHE_VERIFY_ENABLED = _get("SEMANTIC_CACHE_VERIFY_ENABLED", "1") == "1"
+
+# CACHE_VERIFY_TEMPERATURE：LLM 等价判定的采样温度（默认 0，判定要稳定可复现）。
+CACHE_VERIFY_TEMPERATURE = float(_get("CACHE_VERIFY_TEMPERATURE", "0"))
+
+# CACHE_VERIFY_MAX_TOKENS：LLM 等价判定的输出 token 上限（默认 256）。
+#   解析严格要求整个输出（去空白/标点后）就是 YES 或 NO；拿不到明确结论时
+#   按未命中（fail-closed）。
+#   为什么不是 8/32：带推理的模型会先把预算花在隐藏思考上，实测 deepseek-flash
+#   给 8/32 时常返回空 content（判不了 → 永远未命中），给 256 才稳定只输出 YES/NO。
+CACHE_VERIFY_MAX_TOKENS = int(_get("CACHE_VERIFY_MAX_TOKENS", "256"))
+
+# ANSWER_CACHE_TTL_SECONDS：缓存条目过期时间（秒，默认 1 天）。
+#   为什么有主动失效（知识库写入/删除时清旧命名空间）还要 TTL：TTL 是兜底——
+#   万一失效路径没覆盖到（如 Redis 短暂故障丢了 INCR），旧答案最迟也会自己过期。
+ANSWER_CACHE_TTL_SECONDS = int(_get("ANSWER_CACHE_TTL_SECONDS", "86400"))
+
+# ANSWER_CACHE_MAX_ENTRIES：单个缓存命名空间最多保留多少条（LRU 淘汰上限）。
+#   超限时按「最近访问时间」最久没被命中的条目先删（命中会刷新访问时间），
+#   防止 Redis 内存被缓存无限撑大；容量上限与成本的平衡点按访问量调。
+ANSWER_CACHE_MAX_ENTRIES = int(_get("ANSWER_CACHE_MAX_ENTRIES", "500"))
+
+# CACHE_REWRITE_TEMPERATURE：独立问题改写（生成缓存查询 key）的采样温度。
+#   改写要的是「稳定可复现」：同一问题每次改写出同一个 key 才可能命中缓存，
+#   所以用 0（问答本身仍用 LLM_TEMPERATURE=0.3）。
+CACHE_REWRITE_TEMPERATURE = float(_get("CACHE_REWRITE_TEMPERATURE", "0"))
+
+# CACHE_REWRITE_MAX_CHARS：独立问题改写输出的长度上限（字符）。改写模型偶尔
+#   不守指令直接「回答问题」（多行长段），这种输出绝不能当缓存 key——超过
+#   上限或含换行就按改写失败回退（无历史用原问题 / 有历史本轮跳过缓存）。
+CACHE_REWRITE_MAX_CHARS = int(_get("CACHE_REWRITE_MAX_CHARS", "120"))
+
 # ---------- 数据目录 ----------
 DOCS_DIR = PROJECT_ROOT / "data" / "docs"  # 放你自己的知识文档（md/txt）
 CHROMA_DIR = PROJECT_ROOT / "data" / "chroma"  # ChromaDB 向量数据库的存储位置

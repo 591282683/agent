@@ -54,6 +54,7 @@ class ChatRequest(BaseModel):
     history: list[dict] = Field(default_factory=list, max_length=50)
     # 会话 ID（可选）：带上它服务端自动接续/保存历史，调用方无需每次传全量 history；
     # 同 session_id 重复请求会覆盖为最新完整对话。传了 history 则以 history 为准（显式覆盖）
+    # 存储按（用户名, session_id）联合主键隔离：一个用户多个对话互不干扰，跨用户同名也读不到
     session_id: str | None = Field(default=None, max_length=64)
 
 
@@ -138,10 +139,10 @@ async def chat(request: Request, body: ChatRequest):
         {"role": str(m.get("role", "user")), "content": str(m.get("content", ""))}
         for m in body.history
     ]
-    # 会话持久化：带了 session_id 但没传 history → 从库里接上上一轮对话；
+    # 会话持久化：带了 session_id 但没传 history → 从库里接上该用户该会话的上一轮对话；
     # 传了 history 则以调用方给的为准（显式覆盖，适合前端自己管历史的场景）
     if body.session_id and not body.history:
-        history = load_history(body.session_id)
+        history = load_history(user, body.session_id)
 
     def _pump(q, sentinel):
         """把 answer_stream 的产出搬进线程安全队列。
@@ -164,6 +165,7 @@ async def chat(request: Request, body: ChatRequest):
                 try:
                     clean = _strip_display_noise(reply)  # 引用来源等展示噪音不进历史（防污染下轮上下文）
                     save_history(
+                        user,
                         body.session_id,
                         history
                         + [

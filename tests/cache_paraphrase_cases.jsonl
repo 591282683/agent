@@ -1,0 +1,42 @@
+{"kind": "paraphrase", "a": "什么是 RAG？", "b": "RAG 是什么", "note": "同义问法：应命中 L2"}
+{"kind": "paraphrase", "a": "向量检索是怎么工作的", "b": "向量检索的原理是什么", "note": "同义问法"}
+{"kind": "paraphrase", "a": "BM25 关键词检索的作用是什么", "b": "BM25 有什么用", "note": "同义问法"}
+{"kind": "paraphrase", "a": "知识库里的文档怎么更新", "b": "如何更新知识库文档", "note": "同义问法"}
+{"kind": "paraphrase", "a": "系统怎么防止模型编造答案", "b": "如何避免大模型胡编乱造", "note": "同义问法"}
+{"kind": "paraphrase", "a": "Function Calling 是什么", "b": "函数调用是什么意思", "note": "同义问法"}
+{"kind": "paraphrase", "a": "为什么要给回答加引用来源", "b": "回答里的引用来源有什么用", "note": "同义问法"}
+{"kind": "paraphrase", "a": "每天最多能问多少次", "b": "每日提问次数上限是多少", "note": "同义问法"}
+{"kind": "paraphrase", "a": "怎么切换大模型", "b": "更换 LLM 模型的配置方法", "note": "同义问法"}
+{"kind": "paraphrase", "a": "本地 embedding 模型会把文档上传到云端吗", "b": "文档内容会发给云端做向量化吗", "note": "同义问法"}
+{"kind": "distinct", "a": "什么是 RAG？", "b": "RAG 有哪些缺点？", "note": "同主题不同意图：不应命中"}
+{"kind": "distinct", "a": "向量检索是怎么工作的", "b": "向量检索的阈值怎么调", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "BM25 关键词检索的作用是什么", "b": "BM25 和向量检索是怎么融合的", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "如何更新知识库文档", "b": "如何删除知识库文档", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "怎么切换大模型", "b": "怎么切换 embedding 模型", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "每天最多能问多少次", "b": "每天最多能用多少 token", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "为什么要给回答加引用来源", "b": "引用来源的文件名在哪里显示", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "Function Calling 是什么", "b": "怎么新增一个工具", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "系统怎么防止模型编造答案", "b": "系统怎么防止提示词注入", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "本地 embedding 模型会把文档上传到云端吗", "b": "LLM 会把文档上传到云端吗", "note": "同主题不同意图"}
+{"kind": "paraphrase", "a": "什么是语义缓存", "b": "语义缓存是什么意思", "note": "同义问法"}
+{"kind": "paraphrase", "a": "怎么删除知识库里的文档", "b": "如何从知识库移除文档", "note": "同义问法"}
+{"kind": "paraphrase", "a": "限流是怎么实现的", "b": "限流机制是什么", "note": "同义问法"}
+{"kind": "paraphrase", "a": "怎么新增一个工具", "b": "如何注册新的工具", "note": "同义问法"}
+{"kind": "paraphrase", "a": "Redis 挂了会发生什么", "b": "Redis 不可用时系统怎么处理", "note": "同义问法"}
+{"kind": "paraphrase", "a": "怎么调用问答接口", "b": "问答 API 的使用方法", "note": "同义问法"}
+{"kind": "paraphrase", "a": "知识库支持哪些文件格式", "b": "可以上传什么格式的文件到知识库", "note": "同义问法"}
+{"kind": "paraphrase", "a": "为什么回答要标注来源", "b": "回答带引用来源的原因是什么", "note": "同义问法"}
+{"kind": "distinct", "a": "如何启用语义缓存", "b": "如何关闭语义缓存", "note": "反义动作"}
+{"kind": "distinct", "a": "模型为什么会编造答案", "b": "如何避免模型编造答案", "note": "同主题不同意图：原因 vs 做法"}
+{"kind": "distinct", "a": "Redis 怎么配置限流", "b": "Redis 怎么配置缓存", "note": "同主语不同对象"}
+{"kind": "distinct", "a": "服务的默认端口是多少", "b": "服务的默认超时是多少", "note": "同模板不同字段"}
+{"kind": "distinct", "a": "向量检索的阈值怎么调", "b": "语义缓存的阈值怎么调", "note": "同模板不同对象"}
+{"kind": "distinct", "a": "怎么清空语义缓存", "b": "怎么清空知识库", "note": "同动词不同对象"}
+{"kind": "distinct", "a": "如何新增一个工具", "b": "如何使用工具调用", "note": "同主题不同意图"}
+{"kind": "distinct", "a": "系统的限流是怎么做的", "b": "系统的引用来源是怎么做的", "note": "同模板不同对象"}
+{"kind": "distinct", "a": "embedding 模型怎么切换", "b": "LLM 模型怎么切换", "note": "同模板不同对象"}
+{"kind": "distinct", "a": "知识库支持哪些文件格式", "b": "知识库支持多大的文件", "note": "同主题不同维度"}
+{"kind": "distinct", "a": "chunk 大小怎么设置", "b": "chunk 数量怎么统计", "note": "同名词不同动作"}
+{"kind": "distinct", "a": "为什么要给回答加引用来源", "b": "引用来源在界面哪里显示", "note": "原因 vs 位置"}
+{"kind": "distinct", "a": "怎么查看缓存命中的统计", "b": "怎么查看限流拦截的统计", "note": "同模板不同对象"}
+{"kind": "distinct", "a": "用户每天最多能问多少次", "b": "用户每分钟最多能问多少次", "note": "同模板不同时间粒度"}

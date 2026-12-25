@@ -16,12 +16,19 @@ import logging
 import re
 import time
 import uuid  # 生成 trace_id：把一次问答产生的所有日志/用量记录串成一条线
+from functools import partial  # 绑定 trace_id/user，把判定函数收成 base 层要的 (q, c) 回调
 
 import openai  # 用 openai 模块里定义的异常类型（RateLimitError 等）来区分「值得重试」的错误
 from openai import OpenAI  # OpenAI SDK 兼容任何「OpenAI 格式」的 API（DeepSeek 也是）
 
+from app.base import answer_cache  # LLM 响应缓存（base 层基础设施，失败 fail-open）
 from app.base.config import (
     AGENT_MAX_TOOL_ROUNDS,
+    ANSWER_CACHE_ENABLED,
+    CACHE_REWRITE_MAX_CHARS,
+    CACHE_REWRITE_TEMPERATURE,
+    CACHE_VERIFY_MAX_TOKENS,
+    CACHE_VERIFY_TEMPERATURE,
     FALLBACK_COOLDOWN_FAILS,
     FALLBACK_COOLDOWN_SECONDS,
     HISTORY_TURNS,
@@ -136,13 +143,38 @@ def _note_model_failure(model: str) -> None:
                        model, state["fails"], FALLBACK_COOLDOWN_SECONDS)
 
 
+def _add_usage_out(usage_out: dict | None, model: str, total_tokens: int,
+                   cost_usd: float | None) -> None:
+    """把一次 LLM 调用的用量累加进调用方传入的统计字典（usage_out，可选）。
+
+    为什么需要它：缓存命中时要记「这次省了多少 token/钱」，得知道本轮真实
+    回答累计花了多少；但 run_agent 的返回契约（result, hits）不能动，所以
+    用可选出参（与 tool_calls_out 同一模式）把用量顺手带出来。None = 不需要。
+    """
+    if usage_out is None:
+        return
+    usage_out["total_tokens"] = usage_out.get("total_tokens", 0) + total_tokens
+    usage_out["model"] = model  # 最后一次调用的模型（发生降级时以实际模型为准）
+    if cost_usd is not None:
+        usage_out["cost_usd"] = round(usage_out.get("cost_usd", 0.0) + cost_usd, 6)
+
+
 def _ask_llm_with_retries(model: str, messages: list[dict], stream: bool = False,
                           tools=None, want_raw: bool = False,
-                          trace_id: str | None = None, user: str | None = None):
+                          trace_id: str | None = None, user: str | None = None,
+                          temperature: float = LLM_TEMPERATURE,
+                          usage_out: dict | None = None,
+                          max_tokens: int | None = None):
     """对单个模型执行「超时 + 指数退避重试」的 LLM 调用（降级链的内层）。
 
     user：该次调用所属的提问者（用户名/IP），落在用量记录里供按用户配额
     结算与事后按用户对账；None（脚本直调）记为空，配额归入 anonymous 桶。
+
+    temperature：本次采样温度，默认问答用的 LLM_TEMPERATURE；独立问题改写
+    传 CACHE_REWRITE_TEMPERATURE(0) 求稳定可复现。
+    usage_out：可选统计出参（见 _add_usage_out），本轮真实消耗累加进去。
+    max_tokens：本次输出上限（None = 不传，由服务端默认）；语义缓存等价
+    判定只需要 YES/NO，传 CACHE_VERIFY_MAX_TOKENS 防止模型长篇解释白烧钱。
 
     stream=True 时返回流对象；stream=False 且 want_raw=True 返回完整响应对象
     （Agent 循环要读 tool_calls），否则返回文本。重试耗尽后抛出最后一次错误，
@@ -160,18 +192,22 @@ def _ask_llm_with_retries(model: str, messages: list[dict], stream: bool = False
                 model=model,
                 messages=messages,
                 stream=stream,
-                temperature=LLM_TEMPERATURE,  # 温度越低回答越稳定（默认 0.3，可在 config 调）
+                temperature=temperature,  # 温度越低回答越稳定（问答默认 0.3，可在 config 调）
                 # Agent 模式：把工具表透传给服务端，模型才能发起工具调用
                 **({"tools": tools} if tools else {}),
                 # 流式时要求服务端把 token 用量放在「最后一个 chunk」返回，
                 # 供 _stream_with_usage 在流消费完时记录（非流式本来就带 usage）
                 **({"stream_options": {"include_usage": True}} if stream else {}),
+                # 输出长度上限：仅需要简短输出的调用（如缓存等价判定）才传
+                **({"max_tokens": max_tokens} if max_tokens else {}),
             )
             if not stream:
                 # 非流式：usage 直接带在响应里，顺手记一条 token 用量与耗时
                 usage = getattr(resp, "usage", None)
                 if usage is not None:
                     hit = _cache_hit_tokens(usage)  # 输入命中缓存的拆分（三段计价用）
+                    cost = _cost_usd(model, usage.prompt_tokens,
+                                     usage.completion_tokens, hit)
                     log_usage({
                         "kind": "llm_sync",
                         "trace_id": trace_id,  # 同一次问答的所有记录共享此 ID，用于串联对账
@@ -181,15 +217,16 @@ def _ask_llm_with_retries(model: str, messages: list[dict], stream: bool = False
                         "prompt_cache_hit_tokens": hit,  # 命中缓存的部分（与未命中相加=prompt_tokens）
                         "completion_tokens": usage.completion_tokens,
                         "total_tokens": usage.total_tokens,
-                        "cost_usd": _cost_usd(model, usage.prompt_tokens,
-                                              usage.completion_tokens, hit),
+                        "cost_usd": cost,
                         "latency_s": round(time.perf_counter() - started_at, 2),
                         "retries": attempt,  # attempt 恰好等于已重试次数（首次为 0）
                     })
                     quota_add(usage.total_tokens, user)  # 查后结算：计入该用户当日配额累计
+                    _add_usage_out(usage_out, model, usage.total_tokens, cost)
                 return resp if want_raw else resp.choices[0].message.content
             # 流式：包一层生成器，流消费完时由它记录用量（详见 _stream_with_usage）
-            return _stream_with_usage(resp, started_at, attempt, trace_id, model, user)
+            return _stream_with_usage(resp, started_at, attempt, trace_id, model, user,
+                                      usage_out)
         except openai.RateLimitError as e:  # 429：服务繁忙/限流，值得重试
             last_err = e
         except openai.APITimeoutError as e:  # 超时：可能只是网络抖了一下
@@ -233,7 +270,9 @@ def _log_fallback(trace_id: str | None, from_model: str, to_model: str | None,
 
 
 def _ask_llm(messages: list[dict], stream: bool = False, tools=None, want_raw: bool = False,
-             trace_id: str | None = None, user: str | None = None):
+             trace_id: str | None = None, user: str | None = None,
+             temperature: float = LLM_TEMPERATURE, usage_out: dict | None = None,
+             max_tokens: int | None = None):
     """调用 LLM：先主模型重试，重试耗尽仍失败则按降级链换备用模型（清单 1.3）。
 
     trace_id：本次调用所属问答轮次的追踪 ID。Agent 的一次回答 = 多次 LLM
@@ -242,6 +281,12 @@ def _ask_llm(messages: list[dict], stream: bool = False, tools=None, want_raw: b
 
     user：该次调用所属的提问者（用户名/IP），随用量记录落盘、用于按用户
     配额结算（quota_add）与按用户成本对账。
+
+    temperature：本次采样温度（默认问答用的 LLM_TEMPERATURE；独立问题改写
+    传 0 求稳定）；usage_out：可选用量出参（见 _add_usage_out），累加本轮
+    真实消耗（含所有工具轮与最终流式回答），供写缓存时记「省了多少」。
+    max_tokens：本次输出上限（None = 不传）；语义缓存等价判定用
+    CACHE_VERIFY_MAX_TOKENS 限制它只吐 YES/NO，不浪费输出 token。
 
     tools：注册给模型的工具表（Function Calling 用）。None = 不传，
     行为与不带工具的普通调用完全一致。
@@ -264,7 +309,8 @@ def _ask_llm(messages: list[dict], stream: bool = False, tools=None, want_raw: b
             continue
         try:
             result = _ask_llm_with_retries(model, messages, stream, tools, want_raw,
-                                           trace_id, user)
+                                           trace_id, user, temperature, usage_out,
+                                           max_tokens)
             _note_model_success(model)
             return result
         except Exception as e:
@@ -281,13 +327,14 @@ def _ask_llm(messages: list[dict], stream: bool = False, tools=None, want_raw: b
 
 def _stream_with_usage(stream, started_at: float, retries: int,
                        trace_id: str | None = None, model: str = LLM_MODEL,
-                       user: str | None = None):
+                       user: str | None = None, usage_out: dict | None = None):
     """包一层流式响应：流被完整消费完后，记录最后一个 chunk 里的 token 用量。
 
     为什么必须包一层：流式时 token 用量由服务端在「最后一个 chunk」
     （只有 usage、没有文本内容）里返回，只有把流完整读完才能拿到。
     包装成生成器后对调用方完全透明——answer_stream 照常逐块消费，
     不用改任何一行。
+    usage_out：可选用量出参（见 _add_usage_out），与同步调用同一口径。
 
     注意：如果流中途断开（网络异常），这里不会记到用量——那本来就是
     一次失败的调用，没有用量可言（也就不参与配额结算）。
@@ -299,6 +346,7 @@ def _stream_with_usage(stream, started_at: float, retries: int,
     usage = getattr(last_chunk, "usage", None) if last_chunk is not None else None
     if usage is not None:
         hit = _cache_hit_tokens(usage)  # 输入命中缓存的拆分（三段计价用）
+        cost = _cost_usd(model, usage.prompt_tokens, usage.completion_tokens, hit)
         log_usage({
             "kind": "llm_stream",
             "trace_id": trace_id,
@@ -308,12 +356,12 @@ def _stream_with_usage(stream, started_at: float, retries: int,
             "prompt_cache_hit_tokens": hit,  # 命中缓存的部分（与未命中相加=prompt_tokens）
             "completion_tokens": usage.completion_tokens,
             "total_tokens": usage.total_tokens,
-            "cost_usd": _cost_usd(model, usage.prompt_tokens,
-                                  usage.completion_tokens, hit),
+            "cost_usd": cost,
             "latency_s": round(time.perf_counter() - started_at, 2),
             "retries": retries,
         })
         quota_add(usage.total_tokens, user)  # 查后结算：计入该用户当日配额累计
+        _add_usage_out(usage_out, model, usage.total_tokens, cost)
 
 
 # 匹配正文里模型自己标的引用，如 [片段1]、[片段12]（只认「片段」二字，防止误伤普通方括号）
@@ -468,11 +516,15 @@ def _validate_input(question: str, trace_id: str | None = None,
 def run_agent(question: str, history: list[dict] | None, embed_fn,
               tool_calls_out: list[str] | None = None,
               allowed_tools: list[str] | None = None,
-              trace_id: str | None = None, user: str | None = None):
+              trace_id: str | None = None, user: str | None = None,
+              usage_out: dict | None = None):
     """Agent 主循环（完全体）：控制流交给模型，Python 只提供工具和安全兜底。
 
     tool_calls_out：可选的收集器（如评估脚本传一个空列表进来），模型每发起
     一次工具调用就把工具名追加进去；None（默认）时不收集，现有调用方零改动。
+
+    usage_out：可选的用量统计出参（见 _add_usage_out）：本轮所有 LLM 调用
+    （工具轮 + 最终回答）的 token 与成本累加进去，写缓存时用于统计节省量。
 
     allowed_tools：本次运行的工具白名单（安全第②层，见 tools.py）。
     None = 注册表全量放行（向后兼容：ui/api/评估脚本零改动）；传列表则
@@ -523,7 +575,8 @@ def run_agent(question: str, history: list[dict] | None, embed_fn,
     tool_rounds = 0
     direct = None
     for _ in range(AGENT_MAX_TOOL_ROUNDS):
-        resp = _ask_llm(messages, tools=TOOLS, want_raw=True, trace_id=trace_id, user=user)
+        resp = _ask_llm(messages, tools=TOOLS, want_raw=True, trace_id=trace_id, user=user,
+                        usage_out=usage_out)
         msg = resp.choices[0].message
         if not msg.tool_calls:
             direct = msg.content  # 模型决定不查库（或觉得片段够了），直接作答
@@ -551,7 +604,8 @@ def run_agent(question: str, history: list[dict] | None, embed_fn,
         return direct, all_hits
     # 到了轮次上限：流式 + 不带工具，强制基于已检索到的片段作答
     messages.append({"role": "user", "content": "请基于以上检索到的片段回答最初的问题。"})
-    return _ask_llm(messages, stream=True, trace_id=trace_id, user=user), all_hits
+    return _ask_llm(messages, stream=True, trace_id=trace_id, user=user,
+                    usage_out=usage_out), all_hits
 
 
 def _safe_stream(stream, hits):
@@ -589,11 +643,225 @@ def _new_trace_id() -> str:
     return uuid.uuid4().hex[:8]
 
 
+# ---------- LLM 响应缓存（商用化清单 1.2 收尾，存储细节在 base/answer_cache.py） ----------
+# 两个优化叠在入口：
+#   1. 独立问题改写：每条提问先让一个小 LLM 调用把它收敛成「脱离上下文也能
+#      独立理解的标准问句」——只当缓存查询 key，不改真实问答的输入（未命中
+#      时 run_agent 仍拿原始 question + history，问答行为零变化）。有历史时
+#      消解「那第二个呢」这类指代；无历史时去掉寒暄废话（长啰嗦问题同样需要
+#      规范化，所以不做「无历史就不改写」的分支）。这次调用照常记账并
+#      quota_add，计入用户每日配额。
+#   2. 查/写缓存：改写后的问句查 answer_cache（L1 精确 + L2 语义），命中直接
+#      回放上次的答案与 hits（零 LLM 调用，只花一次改写的钱），未命中走原
+#      Agent 流程，完整答完后把结果写进缓存。
+#   3. L2 语义候选二次校验（两道关，fail-closed）：
+#        ① 规则守卫（answer_cache.rule_guard_conflicts，确定性零成本）：比对
+#           两段标准问句的时间粒度/数字/单位/否定/动作方向/实体/限定词，冲突拒绝；
+#        ② LLM 等价判定（本文件的 _verify_cache_hit，经回调注入 base 层）：规则
+#           不冲突时判断两段标准问句是否同一提问意图，只认明确 YES；
+#      判定调用走 _ask_llm 照常记 llm_sync 并 quota_add 计入每日配额；
+#      结论写 kind=cache_verify 留痕；任一关不通过/缺回调/异常按未命中走 Agent。
+#      依赖方向保持 application → base：base 不 import 本层的 LLM 客户端，靠注入。
+
+_REWRITE_SYSTEM_PROMPT = """你是问题规范化助手。把用户问题改写成一个「脱离对话上下文也能独立理解」的完整问句，用作缓存检索键。
+规则：
+1. 有对话历史时，把指代词（它、这个、那第二个、上面说的等）替换成历史里明确的实体；
+2. 去掉寒暄、语气词、重复啰嗦和与提问无关的废话，但必须保留全部否定词、限定条件、数字和专有名词，不得改变原意；
+3. 只输出改写后的问句本身，不要解释、不要引号、不要编号；
+4. 如果问题本身已经简短清晰，原样输出；
+5. 不确定该怎么改写时，原样输出，不要猜测扩充；
+6. 你只负责改写、绝不回答问题：输出必须是单行问句，不能有换行、列表、解释或补充说明。
+"""
+
+
+def _rewrite_standalone(question: str, history: list[dict] | None,
+                        trace_id: str | None = None,
+                        user: str | None = None) -> str | None:
+    """独立问题改写：把问题收敛成标准问句（只作缓存 key，不改真实问答输入）。
+
+    为什么每条请求都改写（不只带历史的）：无历史的啰嗦长问题（「请问一下
+    那个……什么是 RAG 来着？」）同样需要规范化，否则精确层/语义层都难命中。
+
+    为什么温度用 0：同一问题每次改写出同一个 key 才能命中（可复现优先）。
+
+    这次调用走 _ask_llm（带重试/降级）：拿到 usage 会记 llm_sync 并
+    quota_add，所以改写消耗计入该用户每日配额（与正常问答同一口径）。
+
+    失败返回 None，由调用方回退：无历史 → 拿原问题当 key；有历史 →
+    本轮跳过缓存（带指代的问题没消解就做 key，可能错配到别的答案）。
+    """
+    messages = [{"role": "system", "content": _REWRITE_SYSTEM_PROMPT}]
+    # 历史同样先经 _strip_display_noise 清洗：引用来源等展示行不喂给模型
+    for m in (history or [])[-HISTORY_TURNS:]:
+        content = _strip_display_noise(m.get("content", ""))
+        if content:
+            messages.append({"role": m.get("role", "user"), "content": content})
+    messages.append({"role": "user", "content": question})
+    try:
+        text = _ask_llm(messages, trace_id=trace_id, user=user,
+                        temperature=CACHE_REWRITE_TEMPERATURE)
+    except Exception as e:  # 缓存是附加步骤：改写失败不能让问答失败
+        logger.warning("[answer_cache] 独立问题改写失败（trace=%s）：%s", trace_id, e)
+        return None
+    cleaned = (text or "").strip().strip("\"'“”「」")
+    # 改写模型偶发不听指令直接「回答问题」（多行/超长段）：这种文本绝不能当
+    # 缓存 key（既污染缓存又占内存），按改写失败回退——与异常同一处理口径。
+    if not cleaned:
+        return None
+    if "\n" in cleaned or "\r" in cleaned or len(cleaned) > CACHE_REWRITE_MAX_CHARS:
+        logger.warning("[answer_cache] 改写输出不合规（含换行或超长 %d 字符），按改写失败回退",
+                       len(cleaned))
+        return None
+    return cleaned
+
+
+def _cache_key_for(question: str, history: list[dict] | None,
+                   trace_id: str | None = None,
+                   user: str | None = None) -> str | None:
+    """生成本次提问的缓存查询 key：优先用改写结果，失败按有无历史回退。
+
+    无历史改写失败 → 用原问题本身当 key（精确层仍可命中）；
+    有历史改写失败 → 返回 None（本轮跳过缓存，避免带指代的问题乱配答案）。
+    """
+    rewritten = _rewrite_standalone(question, history, trace_id, user)
+    if rewritten:
+        return rewritten
+    return None if history else question
+
+
+_CACHE_VERIFY_SYSTEM_PROMPT = """你是「语义缓存命中」的等价性判定员：判断问题A与问题B是不是同一个提问意图。
+规则：
+1. 先看意图是否相同（问的是同一件事，同义改写/换说法算相同）；
+2. 再看约束是否全部一致：时间或频率（每天/每小时等）、数字、单位、否定、动作方向（启用/关闭、新增/删除、上传/下载）、对象实体或专有名词（embedding/LLM 等）；任一不同都不等价；
+3. 任一问题指代不清或你无法确定时，一律输出 NO；
+4. 只输出一个大写单词：YES 或 NO，不要解释、不要标点、不要回答其中的问题。
+"""
+
+# 判定输出清洗：只留字母数字类字符并转大写，容忍模型带标点/空白/引号
+_VERDICT_NOISE_RE = re.compile(r"[\s。.!！?？\"'“”‘’`]+")
+
+
+def _verify_cache_hit(question: str, cached_question: str,
+                      trace_id: str | None = None,
+                      user: str | None = None) -> bool:
+    """LLM 等价判定（语义缓存二次校验第二关）：两段标准问句是否同一意图。
+
+    输入只有「本次改写后的标准问句」和「缓存条目里上次存下的标准问句」——
+    不给检索片段、不给答案正文（避免模型被长文本带偏）。
+    temperature=CACHE_VERIFY_TEMPERATURE(0) 求确定性；max_tokens 用
+    CACHE_VERIFY_MAX_TOKENS(8) 够装 YES/NO 又防模型长篇解释白烧钱。
+
+    这次调用走 _ask_llm：拿到 usage 照常记 llm_sync 并 quota_add，计入该用户
+    每日配额（校验花钱必须记账，不能成为绕过配额的免费调用）。
+    只有明确输出 YES 才返回 True；NO / 输出不合规 / 调用异常一律 False
+    （fail-closed），并在 kind=cache_verify 留痕 verdict。
+    """
+    messages = [
+        {"role": "system", "content": _CACHE_VERIFY_SYSTEM_PROMPT},
+        {"role": "user", "content": f"问题A：{question}\n问题B：{cached_question}"},
+    ]
+    verdict, accepted = "error", False
+    try:
+        text = _ask_llm(messages, trace_id=trace_id, user=user,
+                        temperature=CACHE_VERIFY_TEMPERATURE,
+                        max_tokens=CACHE_VERIFY_MAX_TOKENS)
+        token = _VERDICT_NOISE_RE.sub("", text or "").upper()
+        if token == "YES":
+            verdict, accepted = "yes", True
+        elif token == "NO":
+            verdict = "no"
+        else:
+            verdict = "invalid"
+            logger.warning("[answer_cache] 等价判定输出不合规，按不等价处理：%r", text)
+    except Exception as e:  # 判定是缓存附加步骤：失败回退未命中，不让本次问答报错
+        logger.warning("[answer_cache] 等价判定调用失败，按未命中处理（trace=%s）：%s",
+                       trace_id, e)
+    finally:
+        log_usage({
+            "kind": "cache_verify",
+            "trace_id": trace_id,
+            "user": user,
+            "verdict": verdict,  # yes / no / invalid / error
+            "accepted": accepted,
+            "question": question[:100],
+            "cached_question": cached_question[:100],
+        })
+    return accepted
+
+
+def _log_cache_rule_reject(verify_out: dict, cache_key: str, trace_id: str | None,
+                           user: str | None) -> None:
+    """规则守卫拒绝语义候选时写一条 kind=cache_verify 留痕（verdict=rule_reject）。"""
+    log_usage({
+        "kind": "cache_verify",
+        "trace_id": trace_id,
+        "user": user,
+        "verdict": "rule_reject",
+        "accepted": False,
+        "question": cache_key[:100],
+        "cached_question": (verify_out.get("cached_question") or "")[:100],
+        "similarity": verify_out.get("similarity"),
+        "conflicts": verify_out.get("conflicts", []),
+    })
+
+
+def _lookup_cache(cache_key: str, embed_fn, trace_id: str | None,
+                  user: str | None) -> dict | None:
+    """查响应缓存：把 LLM 等价判定以回调注入 base 层，规则守卫拒绝也留痕。
+
+    为什么用回调注入：answer_cache 在 base 层，不能（也不该）反向 import
+    application 的 LLM 客户端；由本层把 _verify_cache_hit 传进去，依赖方向
+    保持 application → base。verify_out 是诊断出参，用来识别「未命中」是否
+    被规则守卫拒绝，好补一条 cache_verify 留痕（LLM 判定与调用异常在
+    _verify_cache_hit 内部已自行留痕）。
+    """
+    verify_out: dict = {}
+    verify_fn = partial(_verify_cache_hit, trace_id=trace_id, user=user)
+    entry = answer_cache.lookup(cache_key, embed_fn, verify_fn=verify_fn,
+                                verify_out=verify_out)
+    if entry is None and verify_out.get("rejected_by") == "rule_guard":
+        _log_cache_rule_reject(verify_out, cache_key, trace_id, user)
+    return entry
+
+
+def _log_cache_hit(entry: dict, cache_key: str, trace_id: str | None,
+                   user: str | None) -> None:
+    """写一条 kind=cache_hit 使用记录：哪一层命中、省了多少 token / 成本。"""
+    record = {
+        "kind": "cache_hit",
+        "trace_id": trace_id,
+        "user": user,
+        "level": entry.get("level"),  # exact（精确层）/ semantic（语义层）
+        "question": cache_key[:100],  # 改写后的标准问句（截断留痕，不存全文）
+        "saved_tokens": entry.get("total_tokens") or 0,
+        "saved_cost_usd": entry.get("cost_usd"),  # 缺单价时为 null，不冒充 0
+        "model": entry.get("model"),
+    }
+    if entry.get("level") == "semantic":
+        record["similarity"] = round(entry.get("similarity", 0.0), 4)
+    log_usage(record)
+
+
+def _store_answer_cache(cache_key: str | None, answer: str, hits: list[dict],
+                        usage: dict, embed_fn) -> None:
+    """完整回答产出后写缓存（cache_key 为空则跳过）。
+
+    usage 是 run_agent 通过 usage_out 累加的本轮真实消耗（token/成本/模型），
+    供下次命中时算「省了多少」。缓存自身 fail-open（见 answer_cache.store）。
+    """
+    if not cache_key or not answer:
+        return
+    answer_cache.store(cache_key, answer, hits, embed_fn,
+                       total_tokens=usage.get("total_tokens", 0),
+                       cost_usd=usage.get("cost_usd"),
+                       model=usage.get("model") or LLM_MODEL)
+
+
 def answer(question: str, history: list[dict] | None = None,
            user: str | None = None) -> str:
     """非流式版本：一次性拿到完整回答文本。供测试与脚本调用，界面走流式。
 
-    user：提问者身份（用户名/IP），只落入口级记录（qa/拦截/配额留痕），
+    user：提问者身份（用户名/IP），落入口级记录（qa/拦截/配额/缓存命中留痕），
     供成本归属统计；None（脚本直调）时不记。
     """
     from app.base.embeddings import get_embed_fn
@@ -608,10 +876,26 @@ def answer(question: str, history: list[dict] | None = None,
     if not quota_allow(user):
         log_usage({"kind": "quota_blocked", "trace_id": trace_id, "user": user})
         return QUOTA_EXCEEDED_MESSAGE
-    result, hits = run_agent(question, history, get_embed_fn(), trace_id=trace_id, user=user)
+    embed_fn = get_embed_fn()
+    # 响应缓存（清单 1.2 收尾）：先改写取 key 再查；命中直接回放（再脱敏一次兜底）。
+    # L2 语义候选还要过规则守卫 + LLM 等价判定（均 fail-closed），详见 _lookup_cache。
+    cache_key = None
+    if ANSWER_CACHE_ENABLED:
+        cache_key = _cache_key_for(question, history, trace_id, user)
+        if cache_key:
+            entry = _lookup_cache(cache_key, embed_fn, trace_id, user)
+            if entry is not None:
+                _log_cache_hit(entry, cache_key, trace_id, user)
+                return _redact_sensitive(entry["answer"])
+    usage: dict = {}  # 本轮真实消耗（run_agent 经 usage_out 累加），写缓存时带上
+    result, hits = run_agent(question, history, embed_fn, trace_id=trace_id,
+                             user=user, usage_out=usage)
     if isinstance(result, str):
-        return _redact_sensitive(result)
-    return _redact_sensitive("".join(delta for delta, _ in _safe_stream(result, hits)))
+        final = _redact_sensitive(result)
+    else:
+        final = _redact_sensitive("".join(delta for delta, _ in _safe_stream(result, hits)))
+    _store_answer_cache(cache_key, final, hits, usage, embed_fn)
+    return final
 
 
 def answer_stream(question: str, history: list[dict] | None = None,
@@ -622,11 +906,13 @@ def answer_stream(question: str, history: list[dict] | None = None,
       这样网页上的回答可以像打字机一样一个字一个字地冒出来，
       用户不用干等整个回答生成完。
 
-    user：提问者身份（用户名/IP），只落入口级记录（qa/拦截/配额留痕）。
+    user：提问者身份（用户名/IP），落入口级记录（qa/拦截/配额/缓存命中留痕）。
 
     每次产出 (delta, hits)：
         delta —— 新冒出来的一小段文字
         hits  —— 跨轮累积的检索片段（全局编号），最后用于标注引用来源
+
+    缓存命中时也遵守同一契约：整段答案一次 yield（界面照常展示引用来源）。
 
     延迟导入是为了避免模块间循环依赖。
     """
@@ -643,10 +929,32 @@ def answer_stream(question: str, history: list[dict] | None = None,
         log_usage({"kind": "quota_blocked", "trace_id": trace_id, "user": user})
         yield QUOTA_EXCEEDED_MESSAGE, []
         return
-    result, hits = run_agent(question, history, get_embed_fn(), trace_id=trace_id, user=user)
+    embed_fn = get_embed_fn()
+    # 响应缓存（清单 1.2 收尾）：命中回放上一次的完整答案 + hits，零 Agent 调用；
+    # L2 语义候选同样经规则守卫 + LLM 等价判定（fail-closed），详见 _lookup_cache。
+    cache_key = None
+    if ANSWER_CACHE_ENABLED:
+        cache_key = _cache_key_for(question, history, trace_id, user)
+        if cache_key:
+            entry = _lookup_cache(cache_key, embed_fn, trace_id, user)
+            if entry is not None:
+                _log_cache_hit(entry, cache_key, trace_id, user)
+                yield _redact_sensitive(entry["answer"]), entry["hits"]
+                return
+    usage: dict = {}  # 本轮真实消耗（run_agent 经 usage_out 累加），写缓存时带上
+    result, hits = run_agent(question, history, embed_fn, trace_id=trace_id,
+                             user=user, usage_out=usage)
     if isinstance(result, str):
         # 模型第一轮就决定不查库（闲聊/常识）：答案已完整，整段输出
-        yield _redact_sensitive(result), hits
+        final = _redact_sensitive(result)
+        yield final, hits
+        _store_answer_cache(cache_key, final, hits, usage, embed_fn)
         return
-    # 流式最终回答：逐块脱敏后吐给界面
-    yield from _safe_stream(result, hits)
+    # 流式最终回答：逐块脱敏后吐给界面，同时累积完整文本
+    parts: list[str] = []
+    for delta, chunk_hits in _safe_stream(result, hits):
+        parts.append(delta)
+        yield delta, chunk_hits
+    # 只有流被完整消费完才写缓存（用累积全文）；中途异常或调用方提前关闭
+    # 生成器都不会写到半截答案。
+    _store_answer_cache(cache_key, "".join(parts), hits, usage, embed_fn)
